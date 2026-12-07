@@ -116,6 +116,7 @@ The CUDA compiler generates a CPU version and a GPU version from the same defini
 and kernels or other device functions can call the GPU version. The function body must compile for both targets, so it 
 cannot unconditionally call a host-only or device-only function.  
 
+
 Chapter 3  
 ```cpp
 __global__ void colortoGrayscaleConversion(uint8_t *pout, uint8_t *pin, int width, int height)
@@ -305,4 +306,106 @@ Ex3-5. Consider a three-dimensional tensor with a width of 400, a height of 500,
 as a one-dimensional array in row major order. Specify the array index of the tensor element at x = 10, y = 20, and z = 5?  
 
 Assuming zero-based indexing for the width, height and depth, the index is (5 \* 500 + 20) \* 400 + 10 = 1008010.  
- 
+
+
+Chapter 4  
+Ex4-1. Consider the following CUDA kernel and the corresponding host function that calls it:
+```cpp
+01 __global__ void foo_kernel(int* a, int* b) {
+02 unsigned int i = blockIdx.x*blockDim.x + threadIdx.x;
+03   if(threadIdx.x < 40 || threadIdx.x >= 104) {
+04     b[i] = a[i] + 1;
+05   }
+06   if(i%2 == 0) {
+07     a[i] = b[i]*2;
+08   }
+09   for(unsigned int j = 0; j < 5 - (i%3); ++j) {
+10     b[i] += j;
+11   }
+12 }
+13 void foo(int* a_d, int* b_d) {
+14   unsigned int N = 1024;
+15   foo_kernel <<< (N + 128 - 1)/128, 128 >>>(a_d, b_d);
+16 }
+```
+a. What is the number of warps per block? (128 / 32 = 4)  
+b. What is the number of warps in the grid? (1028 / 128 * 4 = 32)  
+c. For the statement on line 04:  
+i. How many warps in the grid are active? (8 * 3 = 24)  
+ii. How many warps in the grid are divergent? (8 * 2 = 16)  
+iii. What is the SIMD efficiency (in %) of warp 0 of block 0? (32/32 = 100%)  
+iv. What is the SIMD efficiency (in %) of warp 1 of block 0? (8/32 = 25%)  
+v. What is the SIMD efficiency (in %) of warp 3 of block 0? (24/32 = 75%)  
+d. For the statement on line 07:  
+i. How many warps in the grid are active?  (8 * 4 = 32)  
+ii. How many warps in the grid are divergent? (8 * 4 = 32)  
+iii. What is the SIMD efficiency (in %) of warp 0 of block 0? (16/32 = 50%)  
+e. For the loop on line 09:  
+i. How many iterations have no divergence? (3, for j=0, 1, 2)  
+ii. How many iterations have divergence? (2, for j=3, 4)  
+
+Ex4-2. For a vector addition, assume that the vector length is 2000, each thread calculates one output element, and the 
+thread block size is 512 threads. How many threads will be in the grid?  
+
+The grid will contain 2048 threads. You need ⌈2000/512⌉ = 4 blocks, each with 512 threads. Of the 2048 threads launched, 
+2000 compute output elements and the remaining 48 are skipped by a bounds check.
+
+Ex4-3. For the previous question, how many warps do you expect to have divergence due to the boundary check on vector length?  
+
+One warp diverges, assuming 32 threads per warp. The warp covering indices 1984–2015 has 16 threads that pass the `i < 2000` 
+check and 16 that fail. Every other warp either passes or fails the check as a whole, so it does not diverge.
+
+Ex4-4. Consider a hypothetical block with 8 threads executing a section of code before reaching a barrier. The threads 
+require the following amount of time (in microseconds) to execute the sections: 2.0, 2.3, 3.0, 2.8, 2.4, 1.9, 2.6, 2.9 
+and spend the rest of their time waiting for the barrier. What percentage of the threads’ total execution time is spent 
+waiting for the barrier?  
+
+About 17.08% of the threads’ total time is spent waiting at the barrier. The barrier releases when the slowest thread arrives at 
+3.0μs. Each of the 8 threads therefore spends 3.0μs either executing or waiting, for a combined total of 24 thread-μs. The 
+execution times add up to 19.9 thread-μs, leaving 24.0-19.9 = 4.1 thread-μs of waiting. The waiting percentage is 4.1/24.0 = 17.08%.
+
+Ex4-5. A CUDA programmer says that if they launch a kernel with only 32 threads in each block, they can leave out the 
+__syncthreads() instruction wherever barrier synchronization is needed. Do you think this is a good idea? Explain.  
+
+No. A block of 32 threads fits in one warp, but being in the same warp is not a substitute for a barrier. Independent thread 
+scheduling means you cannot assume that all lanes reach a given instruction together. For example, one lane might read shared 
+memory before another lane has written the value it needs. Keep `__syncthreads()` where block-wide synchronization is needed. 
+If only threads in a single warp need to synchronize, you can use `__syncwarp()` with a mask that names the participating lanes. 
+It provides both synchronization and memory ordering among those lanes.  
+
+Ex4-6. If a CUDA device’s SM (streaming multiprocessor) can take up to 1536 threads and up to 4 thread blocks. Which of 
+the following block configuration would result in the most number of threads in the SM? (c)  
+a. 128 threads per block  
+b. 256 threads per block  
+c. 512 threads per block  
+d. 1024 threads per block  
+
+Ex4-7. Assume a device that allows up to 64 blocks per SM and 2048 threads per SM. In­dicate which of the following 
+assignments per SM is possible. In the cases where it is possible, indicate the occupancy level.  
+a. 8 blocks with 128 threads each  (8 * 128 / 2048 = 50%)  
+b. 16 blocks with 64 threads each  (16 * 64 / 2048 = 50%)  
+c. 32 blocks with 32 threads each  (32 * 32 / 2048 = 50%)  
+d. 64 blocks with 32 threads each  (64 * 32 / 2048 = 100%)  
+e. 32 blocks with 64 threads each  (32 * 64 / 2048 = 100%)  
+
+Ex4-8. Consider a GPU with the following hardware limits: 2048 threads/SM, 32 block­s/SM, and 64 K (65,536) registers/SM. 
+For each of the following kernel character­istics, specify if the kernel can achieve full occupancy. If not, specify the 
+limiting factor.  
+a. The kernel uses 128 threads/block and 30 registers/thread.  
+b. The kernel uses 32 threads/block and 29 registers/thread.  
+c. The kernel uses 256 threads/block and 34 registers/thread.  
+
+a. 100% occupancy. The 2048 / 128 = 16 blocks fit within the 32-block limit and use 2048 \* 30=61440 registers, below 65,536.  
+b. 50% occupancy. The 32-block limit allows only 32 \* 32 = 1024 resident threads. 1024 / 2048 = 50%.  
+c. 87.5% occupancy. Only 65536/256/34 = 7 blocks fit, 2048 - 256 \* 7 = 256 threads unsued. 256 \*7 / 2048 = 87.5%.  
+
+Ex4-9. A student mentions that they were able to multiply two 1024×1024 matrices using a matrix multiplication kernel with 
+32×32 thread blocks. The student is using a CUDA device that allows up to 512 threads per block and up to 8 blocks per SM.
+The student further mentions that each thread in a thread block calculates one element of the result matrix. What would 
+be your reaction and why?  
+
+The student’s claim is inconsistent with the device limits. A 32×32 thread block contains 1024 threads, exceeding the device’s 
+limit of 512 threads per block, so CUDA would reject the kernel launch. The limit of 8 blocks per SM applies to how many valid 
+blocks can reside on an SM at once. It does not allow an oversized block to be split. To keep one thread per output element, 
+the student could use 16×32 thread blocks (512 threads each) and a 64×32 grid of blocks to cover the 1024×1024 output.  
+
