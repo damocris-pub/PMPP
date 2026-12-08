@@ -409,3 +409,229 @@ limit of 512 threads per block, so CUDA would reject the kernel launch. The limi
 blocks can reside on an SM at once. It does not allow an oversized block to be split. To keep one thread per output element, 
 the student could use 16×32 thread blocks (512 threads each) and a 64×32 grid of blocks to cover the 1024×1024 output.  
 
+
+
+Chapter 5  
+```cpp
+#define TILE_WIDTH 16
+__global__ void matrixMulKernel(float *A, float *B, float *C, int n, int w, int m)
+{
+  __shared__ float Mds[TILE_WIDTH][TILE_WIDTH];
+  __shared__ float Nds[TILE_WIDTH][TILE_WIDTH];
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int row = blockIdx.y * TILE_WIDTH + ty;
+  int col = blockIdx.x * TILE_WIDTH + tx;
+  float sum = 0.0;
+  for (int ph = 0; ph < (w + TILE_WIDTH - 1) / TILE_WIDTH; ++ph) {
+    int c = ph * TILE_WIDTH + tx;
+    int r = ph * TILE_WIDTH + ty;
+    if (row < n && c < w) {
+      Mds[ty][tx] = A[row * w + c];
+    } else {
+      Mds[ty][tx] = 0.0f;
+    }
+    if (r < w && col < m) {
+      Nds[ty][tx] = B[r * w + col];
+    } else {
+      Nds[ty][tx] = 0.0f;
+    }
+    __syncthreads();
+    for (int k = 0; k < TILE_WIDTH; ++k) {
+      sum += Mds[ty][k] * Nds[k][tx];
+    }
+    __syncthreads();
+  }
+  if (row < n && col < m) {
+    C[row * m + col] = sum;
+  }
+}
+
+__global__ void matrixTransKernel(float* A, int m, int n)
+{
+  __shared__ float blockA[TILE_WIDTH][TILE_WIDTH];
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int row0 = blockIdx.y * TILE_WIDTH;
+  int col0 = blockIdx.x * TILE_WIDTH;
+  int row = row0 + ty;
+  int col = col0 + tx;
+  if (row < m && col < n) {
+    blockA[ty][tx] = A[row * n + col];
+  }
+  __syncthreads();
+  if (row < m && col < n && row0 + tx < m && col0 + ty < n) {
+    A[row * n + col] = blockA[tx][ty];
+  }
+}
+```
+
+Ex5-1. Consider matrix addition. Can one use shared memory to reduce the global memory bandwidth consumption?  
+
+No. In standard element-wise matrix addition, each thread computes $C_{i,j} = A_{i,j} + B_{i,j}$. It reads two input elements 
+that no other thread needs and writes one unique output element. Since there is no data reuse across threads, staging the inputs 
+in shared memory would not eliminate any global memory reads or writes. To use the available bandwidth efficiently, arrange 
+for neighboring threads to access consecutive elements so their global memory accesses are coalesced.  
+
+Ex5-2. Draw the equivalent of Fig. 5.7 for a 8×8 matrix multiplication with 2×2 tiling and 4×4 tiling. Verify that the 
+reduction in global memory bandwidth is indeed proportional to the dimension size of the tiles.  
+
+For $C = A \times B$, one thread blocks computes one tile of C, The diagrams below show the block computing the upper-left tile 
+(`X`), Each digit marks an entire input tile and gives the phase in which the block loads it. In each phase, the block multiplies 
+the two tiles with the same digit and accumulates the result into `X`.  
+2×2 tiling: Each 8×8 matrix is a 4×4 grid of tiles. The block needs 4 phases.  
+```text
+       A                  B                  C
+[ 0  1  2  3 ]     [ 0  ·  ·  · ]     [ X  ·  ·  · ]
+[ ·  ·  ·  · ]     [ 1  ·  ·  · ]     [ ·  ·  ·  · ]
+[ ·  ·  ·  · ]     [ 2  ·  ·  · ]     [ ·  ·  ·  · ]
+[ ·  ·  ·  · ]     [ 3  ·  ·  · ]     [ ·  ·  ·  · ]
+```
+2×2 tiling: Each 8×8 matrix is a 2×2 grid of tiles. The block needs 2 phases.  
+```text
+    A             B             C
+[ 0  1 ]       [ 0  · ]       [ X  · ]
+[ ·  · ]       [ 1  · ]       [ ·  · ]
+```
+For any other output tile C_{i,j}, the pattern is the same: move across tile row i of A and down tile column j of B.  
+
+Global-memory reads for the whole multiplication:  
+1x1: Output blocks is 64, 8 phases per block, elements read per block per phase is 1+1 = 2, total elements read is 1024.  
+2x2: Output blocks is 16, 4 phases per block, elements read per block per phase is 4+4 = 8, total elements read is 512.  
+4x4: Output blocks is 4, 2 phases per block, elements read per block per phase is 16+16 = 32, total elements read is 256.  
+With tile width T, each loaded element of A is reused across T output columns, and each loaded element of B is reused across 
+T output rows. Thus 2x2 tiling requires half the untiled input-read bandwidth, and 4x4 tiling requires one quarter for the 
+same computation rate. The reduction factor is the tile width $T$, not the tile area $T^2$. This comparison excludes the 64 
+output writes, which are unchanged. 
+
+Ex5-3. What type of incorrect execution behavior can happen if one forgot to use one or both __syncthreads() in the kernel 
+of Fig. 5.9?  
+
+In the tiled matrix multiplication kernel, the two `__syncthreads()` calls prevent different races on the shared-memory tiles:
+Omit the first barrier (after loading the tiles): A thread may start computing before other threads have loaded the tile 
+elements it needs. It may read uninitialized values or values left over from the previous iteration.
+Omit the second barrier (after computing with the tiles): A faster thread may start loading the next tiles into shared memory 
+while a slower thread is still reading the current tiles. The slower thread may then use values from the wrong tile.
+Omitting either barrier can produce incorrect matrix entries. If both are omitted, both races are possible, and the results 
+may vary with thread scheduling.
+
+Ex5-4. Assuming capacity were not an issue for registers or shared memory, give one important reason why it would be valuable 
+to use shared memory instead of registers to hold values fetched from global memory? Explain your answer.  
+
+Shared memory lets threads in the same block reuse values that one thread fetched from global memory. Registers are private to 
+each thread, so storing a value in a register does not make it directly available to other threads. With shared memory, one 
+thread can load the value, and after synchronization, other threads in the block can read it without issuing their own 
+global-memory loads. This reduces global-memory traffic even when register capacity is unlimited.
+
+Ex5-5. For our tiled matrix-matrix multiplication kernel, if we use a 32x32 tile, what is the reduction of memory bandwidth 
+usage for input matrices M and N?  
+
+A 32×32 tile reduces global-memory reads for input matrices M and N by a factor of 32 compared with the untiled kernel. Each 
+input element loaded into shared memory is reused by 32 threads, so the kernel uses 1/32 as much input read bandwidth for the 
+same work - a 96.875% reduction.
+
+Ex5-6. Assume that a CUDA kernel is launched with 1000 thread blocks each of which has 512 threads. If a variable is declared 
+as a local variable in the kernel, how many versions of the variable will be created through the lifetime of the execution of 
+the kernel?  
+
+Each thread has its own instance of the local variable, so there are 1000 \* 512 = 512000 instances over the kernel’s execution. 
+They do not all have to exist at the same time.  
+
+Ex5-7. In the previous question, if a variable is declared as a shared memory variable, how many versions of the variable 
+will be created through the lifetime of the execution of the kernel?  
+
+One copy is created per thread block, so if kernel launches 1000 blocks, it creates 1000 copies over the lifetime of the kernel. 
+All threads in a block share that block’s copy.
+
+Ex5-8. Consider performing a matrix multiplication of two input matrices with dimensions N×N. How many times is each element 
+in the input matrices requested from global memory when:  
+a. There is no tiling? (N)  
+b. Tiles of size TxT are used? (⌈N/T⌉)  
+
+Ex5-9. A kernel performs 36 floating point operations and 7 32-bit global memory accesses per thread. For each of the following 
+device properties, indicate whether this kernel is compute-bound or memory-bound.  
+a. Peak FLOPS = 200 GFLOPS, Peak Memory Bandwidth = 100 GB/s. (memory-bound, 200 / 36 > 100 / 7 / 4)  
+b. Peak FLOPS = 300 GFLOPS, Peak Memory Bandwidth = 250 GB/s. (compute-bound, 300 / 36 < 250 / 7 / 4)  
+
+Ex5-10. To manipulate tiles, a new CUDA programmer has written the following device kernel which will transpose each tile in 
+a matrix. The tiles are of size BLOCK_SIZE by BLOCK_SIZE, and each of the dimensions of matrix A is known to be a multiple 
+of BLOCK_SIZE. The kernel invocation and code are shown below. BLOCK_WIDTH is known at compile-time and could be set anywhere 
+from 1 to 20.  
+```cpp
+01 dim3 blockDim(BLOCK_SIZE, BLOCK_SIZE);
+02 dim3 gridDim(A_width/blockDim.x, A_height/blockDim.y);
+03 BlockTranspose <<<gridDim, blockDim>>>(A, A_width, A_height);
+04 __global__ void
+05 BlockTranspose(float* A_elements, int A_width, int A_height)
+06 {
+07   __shared__ float blockA[BLOCK_SIZE][BLOCK_SIZE];
+08   int baseIdx = blockIdx.x * BLOCK_SIZE + threadIdx.x;
+09   baseIdx += (blockIdx.y * BLOCK_SIZE + threadIdx.y) * A_width;
+10   blockA[threadIdx.y][threadIdx.x] = A_elements[baseIdx];
+11   A_elements[baseIdx] = blockA[threadIdx.x][threadIdx.y];
+12 }
+```
+a. Out of the possible range of values for BLOCK_SIZE, for what values of BLOCK_SIZE will this kernel function execute correctly 
+on the device?  
+b. If the code does not execute correctly for all BLOCK_SIZE values, what is the root cause of this incorrect execution behavior? 
+Suggest a fix to the code to make it work for all BLOCK_SIZE values.  
+
+a. Under the exercise’s implicit assumption that a 32-thread warp executes in lockstep, the expected answer is 1 through 5. The 
+block has $B^2$ threads, so it fits in one warp for 1 ≤ B ≤ 5. At B = 6, the block already spans two warps. For portable CUDA 
+correctness, however, only B = 1 is guaranteed without synchronization: even threads in the same warp should not rely on implicit 
+lockstep to exchange data through shared memory.  
+b. Thread `(x, y)` reads a shared-memory value written by thread `(y, x)`. Nothing between lines 10 and 11 guarantees that the 
+writer has finished before the reader accesses that value. Insert a block-wide barrier between the lines:
+```cpp
+blockA[threadIdx.y][threadIdx.x] = A_elements[baseIdx];
+__syncthreads();
+A_elements[baseIdx] = blockA[threadIdx.x][threadIdx.y];
+```
+The barrier makes every tile write visible to every thread in the block before any transposed read, so the kernel works for 
+all BLOCK_SIZE values.  
+
+Ex5-11. Consider the following CUDA kernel and the corresponding host function that
+calls it:
+```cpp
+01 __global__ void foo_kernel(float* a , float* b) {
+02   unsigned int i = blockIdx.x*blockDim.x + threadIdx.x;
+03   float x[4];
+04   __shared__ float y_s;
+05   __shared__ float b_s[128];
+06   for(unsigned int j = 0; j < 4; ++j) {
+07     x[j] = a[j*blockDim.x*gridDim.x + i];
+08   }
+09   if(threadIdx.x == 0) {
+10     y_s = 7.4f;
+11   }
+12   b_s[threadIdx.x] = b[i];
+13   __syncthreads();
+14   b[i] = 2.5f*x[0] + 3.7f*x[1] + 6.3f*x[2] + 8.5f*x[3]
+15     + y_s*b_s[threadIdx.x] + b_s[(threadIdx.x + 3)%128];
+16 }
+17 void foo(float* a_d , float* b_d) {
+18   unsigned int N = 1024;
+19   foo_kernel<<<(N + 128 - 1)/128, 128>>>(a_d , b_d);
+20 }
+```
+a. How many versions of the variable i are there? (1024/128 \* 128 = 1024)  
+b. How many versions of the array x[] are there? (1024/128 \* 128 = 1024)  
+c. How many versions of the variable y_s are there? (1024/128 = 8)  
+d. How many versions of the array b_s[] are there? (1024/128 = 8)  
+e. What is the amount of shared memory used per block (in B)? ((1 + 128) \* 4 = 512 B)  
+f. What is the floating point to global memory access ratio of the kernel (in OP/B)? (0.417 OP/B)  
+
+Each thread performs 5 float multiplications and 5 float addtions. It reads 4 floats from a and 1 float from b, then 
+write 1 float back to b, so OP/B is 10 / (6 \* 4) = 0.417.  
+
+Ex5-12. Consider a GPU with the following hardware limits: 2048 threads/SM, 32 blocks/SM, 65536 registers/SM, and 96 KB of 
+shared memory/SM. For each of the following kernel characteristics, specify if the kernel can achieve full occupancy. If not, 
+specify the limiting factor.  
+a. The kernel uses 64 threads/block, 27 registers/thread, and 4 KB of shared memory/block.  
+b. The kernel uses 256 threads/block, 31 registers/thread, and 8 KB of shared memory/block.  
+
+a. No — shared memory limits occupancy to 75%. Full occupancy requires 2048/64 = 32 blocks. Those blocks fit the 32-block 
+limit and need only 2048\*27 = 55296 registers, but they need 32\*4=128 KB of shared memory. Only 96/4 = 24 blocks fit, giving 
+24\*64 = 1536 active threads out of 2,048.  
+b. Yes — full occupancy is achievable. It requires 2048/256 = 8 blocks. Together they use 2048\*31 = 63488 registers and 
+8\*8 = 64 KB of shared memory, both within the SM limits.  
