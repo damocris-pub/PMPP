@@ -410,7 +410,6 @@ blocks can reside on an SM at once. It does not allow an oversized block to be s
 the student could use 16×32 thread blocks (512 threads each) and a 64×32 grid of blocks to cover the 1024×1024 output.  
 
 
-
 Chapter 5  
 ```cpp
 #define TILE_WIDTH 16
@@ -632,6 +631,147 @@ b. The kernel uses 256 threads/block, 31 registers/thread, and 8 KB of shared me
 
 a. No — shared memory limits occupancy to 75%. Full occupancy requires 2048/64 = 32 blocks. Those blocks fit the 32-block 
 limit and need only 2048\*27 = 55296 registers, but they need 32\*4=128 KB of shared memory. Only 96/4 = 24 blocks fit, giving 
-24\*64 = 1536 active threads out of 2,048.  
+24\*64 = 1536 active threads out of 2048.  
 b. Yes — full occupancy is achievable. It requires 2048/256 = 8 blocks. Together they use 2048\*31 = 63488 registers and 
 8\*8 = 64 KB of shared memory, both within the SM limits.  
+
+
+Chapter 6  
+Ex6-1. Consider the following CUDA kernel:
+```cpp
+01 __global__ void foo_kernel(float* a , float* b , float* c , float* d , float* e) {
+02   unsigned int i = blockIdx.x*blockDim.x + threadIdx.x;
+03   __shared__ float a_s[256];
+04   __shared__ float bc_s[4*256];
+05   a_s[threadIdx.x] = a[i];
+06   for (unsigned int j = 0; j < 4; ++j) {
+07     bc_s[j*256 + threadIdx.x] = b[j*blockDim.x*gridDim.x + i] + c[i*4 + j];
+08   }
+09   __syncthreads();
+10   d[i + 8] = a_s[threadIdx.x];
+11   e[i*8] = bc_s[threadIdx.x*4];
+12 }
+```
+For each of the following memory accesses, specify whether they are coalesced, uncoalesced, or if coalescing is not applicable.
+a. The access to array a of line 05 (coalesced)  
+b. The access to array a_s of line 05 (not applicable)  
+c. The access to array b of line 07 (coalesced)  
+d. The access to array c of line 07 (uncoalesced, adjacent lanes read floats 4 elements apart)  
+e. The access to array bc_s of line 07 (not applicable)  
+f. The access to array a_s of line 10 (not applicable)  
+g. The access to array d of line 10 (coalesced)  
+h. The access to array bc_s of line 11 (not applicable)  
+i. The access to array e of line 11 (uncoalesced, adjacent lanes write floats 8 elements apart)  
+
+Ex6-2. Write a matrix multiplication kernel function that uses corner turning, corresponding to the design illustrated in 
+Fig. 6.4.    
+
+Assume A is an `n × w` row-major matrix, B is a `w × m` column-major matrix, and C is an `n × m` row-major matrix. The corner 
+turning is the assignment to `Bs[tx][ty]`: consecutive tx values read consecutive rows of one column of B, but place those 
+values in a shared tile indexed as `Bs[k][tx]` during multiplication.
+```cpp
+#define TILE 32
+__global__ void matrixMulKernel(float *A, float *B, float *C, int n, int w, int m)
+{
+  __shared__ float As[TILE][TILE];
+  __shared__ float Bs[TILE][TILE + 1];  // Padding avoids bank conflicts
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int row = blockIdx.y * TILE + ty;
+  int col = blockIdx.x * TILE + tx;
+  float sum = 0.0f;
+  for (int base = 0; base < w; base += TILE) {
+    // Read across a row of A.
+    int k = base + tx;
+    As[ty][tx] = (row < n && k < w) ? A[row * w + k] : 0.0f;
+    // Read down a column of B and turn the tile in shared memory.
+    int bCol = blockIdx.x * TILE + ty;
+    Bs[tx][ty] = (k < w && bCol < m) ? B[bCol * w + k] : 0.0f;
+    __syncthreads();
+    for (int i = 0; i < TILE; ++i) {
+      sum += As[ty][i] * Bs[i][tx];
+    }
+    __syncthreads();
+  }
+  if (row < n && col < m) {
+    C[row * m + col] = sum;
+  }
+}
+
+dim3 block(TILE, TILE);
+dim3 grid((m + TILE - 1) / TILE, (n + TILE - 1) / TILE);
+matrixMulKernel<<<grid, block>>>(A, B, C, n, w, m);
+```
+
+Ex6-3. For tiled matrix multiplication in Chapter 5, out of the possible range of values for BLOCK_SIZE, for what values of 
+BLOCK_SIZE will the kernel completely avoid uncoalesced accesses to global memory? (You need to consider only square blocks.)  
+
+Out of the possible range of values for a square thread block, BLOCK_SIZE = 32 is the only value that completely avoids 
+uncoalesced accesses to global memory (assuming matrix widths are multiples of 32 and properly aligned). In CUDA, the maximum 
+number of threads per block is 1024. Because we are considering only square blocks BLOCK_SIZE $\times$ BLOCK_SIZE, we must 
+have $1 \le BLOCK_SIZE \le 32$. In the Chapter 5 tiled matrix multiplication kernel (assuming single-precision floats in 
+row-major layout), a thread with `(tx, ty)` = `(threadIdx.x, threadIdx.y)` accesses global memory at:  
+
+* Matrix $M$: `M[Row * Width + (ph * BLOCK_SIZE + tx)]` (where `Row = by * BLOCK_SIZE + ty`)  
+* Matrix $N$: `N[(ph * BLOCK_SIZE + ty) * Width + Col]` (where `Col = bx * BLOCK_SIZE + tx`)  
+* Matrix $P$: `P[Row * Width + Col]`  
+
+In all three accesses, threads with the same ty and consecutive tx values access consecutive elements in global memory. 
+Meanwhile, threads in a 2D block are linearized into 32-thread warps according to: $Thread ID = ty \times BLOCK_SIZE + tx$. 
+For a warp's global memory request to be completely coalesced into a single 128-byte DRAM burst/cache-line transaction (32 
+threads $\times$ 4 bytes), all 32 threads in the warp must access a single contiguous 32-element segment of memory. This 
+requires BLOCK_SIZE to be a multiple of the warp size (32).  
+If BLOCK_SIZE = 32 (Fully Coalesced): Each block has $32 \times 32 = 1024$ threads. Every warp corresponds to one full row of 
+the thread block (constant ty, while tx ranges from 0 to 31). Consequently, all 32 threads in every warp access 32 consecutive 
+memory addresses when loading M, loading N, and storing P.  
+If BLOCK_SIZE < 32 (Partially Uncoalesced): A 32-thread warp spans multiple rows of the thread block (multiple values of ty). 
+For example, if BLOCK_SIZE = 16, a warp consists of 16 threads with `ty = 0` and 16 threads with `ty = 1`. Those two half-warps 
+access two different rows of the matrix separated by Width elements in memory, splitting the warp's access across non-contiguous 
+memory locations and requiring multiple memory transactions. (If BLOCK_SIZE is not a divisor of 32, warps also cross row boundaries 
+mid-warp, causing misaligned accesses as well.)  
+If BLOCK_SIZE > 32 (Invalid): The next multiple of 32 is 64, which would require $64 \times 64 = 4096$ threads per block—exceeding 
+the hardware limit of 1024 threads per block.  
+
+Ex6-4. Implement a vector addition kernel that uses vector loads and handles the boundary conditions correctly.  
+
+In CUDA, float4 lets each thread load four consecutive float values from each input. Use the vector path only when all four elements 
+are in bounds; otherwise, add the remaining elements one at a time.  
+```cpp
+__global__ void add_vectors(float* a, float* b, float *out, size_t n)
+{
+  size_t tid = blockIdx.x * blockDim.x + threadIdx.x;
+  size_t i = tid * 4;
+  if (i < n) {
+    if (i <= n-4) {
+      float4 x4 = *(float4 *)(a + i);
+      float4 y4 = *(float4 *)(b + i);
+      *(float4 *)(out + i) = make_float4(x4.x + y4.x, x4.y + y4.y, x4.z + y4.z, x4.w + y4.w);
+    } else {
+      for (size_t j = i; j < n; ++j) {
+        out[j] = a[j] + b[j];
+      }
+    }
+  }
+}
+
+constexpr unsigned threads = 256;
+const size_t groups = n / 4 + (n % 4 != 0);
+add_vector<<<(groups + threads -1)/threads, threads>>>(a, b, out, n);
+```
+The float4 accesses require a, b, and out to be 16-byte aligned. Base pointers from `cudaMalloc` satisfy this, and i is always a 
+multiple of four floats, so each vector access preserves that alignment.
+
+Ex6-5. Consider the following shared memory array and access to the array by a block with one warp (32 threads):  
+```cpp
+__shared__ float a[1024];
+a[threadIdx.x*stride] = ...;
+```
+Assume 32 shared-memory banks and 4-byte floats and a[0] is placed in bank 0. For each of the following values of stride, specify 
+the banks accessed by the warp and the number of bank conflicts on each bank (if any):  
+a. stride = 32  (access bank 0, extra 31 conflicts)  
+b. stride = 31  (access bank 0~31, 0 conflict)  
+c. stride = 24  (access bank 0, 8, 16, 24, extra 7 conflicts)  
+d. stride = 16  (access bank 0, 16, extra 15 conflicts)  
+e. stride = 12  (access bank 0, 4, 8, 12, 16, 20, 24, 28, extra 3 conflicts)  
+f. stride = 8  (access bank 0, 8, 16, 24, extra 7 conflicts)  
+g. stride = 7  (access bank 0~31, 0 conflict)  
