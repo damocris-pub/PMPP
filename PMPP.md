@@ -3,10 +3,10 @@ Chapter 2
 __global__ void vecAddKernel(float *A, float *B, float *C, int n)
 {
   int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i < n) {
-    C[i] = A[i] + B[i];
-  }
+  if (i >= n) return;
+  C[i] = A[i] + B[i];
 }
+
 
 void vecAdd(float *A, float *B, float *C, int n)
 {
@@ -119,52 +119,50 @@ cannot unconditionally call a host-only or device-only function.
 
 Chapter 3  
 ```cpp
-__global__ void colortoGrayscaleConversion(uint8_t *pout, uint8_t *pin, int width, int height)
+__global__ void colortoGrayscaleConversion(uint8_t *in, uint8_t *out, int width, int height)
 {
   int col = blockIdx.x * blockDim.x + threadIdx.x;
   int row = blockIdx.y * blockDim.y + threadIdx.y;
-  if (row < height && col < width) {
-    int grayOffset = row * width + col;
-    int rgbOffset = grawOffset * CHANNELS;
-    uint8_t r = pin[rgbOffset];
-    uint8_t g = pin[rgbOffset + 1];
-    uint8_t b = pin[rgbOffset + 2];
-    pout[grayOffset] = (uint8_t)(0.21f * r + 0.71f * g + 0.07f * b);
-  }
+  if (row >= height || col >= width) return;
+  int grayOffset = row * width + col;
+  uint8_t r = in[grayOffset * 3];
+  uint8_t g = in[grayOffset * 3 + 1];
+  uint8_t b = in[grayOffset * 3 + 2];
+  out[grayOffset] = (uint8_t)(0.21f * r + 0.71f * g + 0.07f * b);
 }
 
-__global__ void blurKernel(uint8_t *in, uint8_t *out, int w, int h)
+
+#define BLUR_SIZE 2
+
+__global__ void blurKernel(uint8_t *in, uint8_t *out, int m, int n)
 {
   int col = blockIdx.x * blockDim.x + threadIdx.x;
   int row = blockIdx.y + blockDim.y + threadIdx.y;
-  if (row < h && col < w) {
-    int pixVal = 0;
-    int pixels = 0;
-    for (int blurRow = -BLUR_SIZE; blurRow <= BLUR_SIZE; ++blurRow) {
-      for (int blurCol = -BLUR_SIZE; blurCol <= BLUR_SIZE; ++blurCol) {
-        int curRow = row + blurRow;
-        int curCol = col + blurCol;
-        if (curRow >= 0 && curRow < h && curCol >= 0 && curCol < w) {
-          pixVal += in[curRow * w + curCol];
-          ++pixels;
-        }
-      }
+  if (row >= m || col >= n) return;
+  int sum = 0;
+  int cnt = 0;
+  for (int i = -BLUR_SIZE; i <= BLUR_SIZE; ++i) {
+    if (row + i < 0 || row + i >= m) continue;
+    for (int j = -BLUR_SIZE; j <= BLUR_SIZE; ++j) {
+      if (col + j < 0 || col + j >= n) continue;
+      sum += in[(row + i) * n + col + j];
+      ++cnt;
     }
-    out[row  * w + col] = (uint8_t)((float)pixVal / pixels);
   }
+  out[row  * w + col] = (uint8_t)((float)sum / cnt);
 }
 
-__global__ void MatrixMulKernel(float *A, float *B, float *C, int width)
+
+__global__ void MatrixMulKernel(float *A, float *B, float *C, int m, int w, int n)
 {
   int row = blockIdx.y * blockDim.y + threadIdx.y;
   int col = blockIdx.x * blockDim.x + threadIdx.x;
-  if (row < width && col < width) {
-    float sum = 0.0;
-    for (int k = 0; k < width; ++k) {
-      sum += A[row * width + k] * B[k * width + col];
-    }
-    C[row * width + col] = sum;
+  if (row >= m || col >= n) return;
+  float sum = 0.0;
+  for (int k = 0; k < w; ++k) {
+    sum += A[row * w + k] * B[k * w + col];
   }
+  C[row * w + col] = sum;
 }
 ```
 
@@ -181,46 +179,46 @@ a. A thread's global index selects its row. The thread loops over all n columns,
 ```cpp
 __global__  void matMulRow(const float *A, const float *B, float *C, int m, int w, int n)
 {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= m)
-    return;
-  for (int j = 0; j < n; ++j) {
+  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= m) return;
+  for (int i = 0; i < n; ++i) {
     float sum = 0.0f;
-    for (int k = 0; k < w; ++k) {
-      sum += A[i * w + k] * B[k * n + j];
+    for (int j = 0; j < w; ++j) {
+      sum += A[tid * w + j] * B[j * n + i];
     }
-    C[i * n + j] = sum;
+    C[tid * n + i] = sum;
   }
 }
 
+const int threads = 32;
 matMulRow<<<(m + threads - 1)/threads, threads>>>(A, B, C, m, w, n);
 ```
 b. The global index now selects a column. The thread loops over all m rows.
 ```cpp
 __global__  void matMulCol(const float *A, const float *B, float *C, int m, int w, int n)
 {
-  int j = blockIdx.x * blockDim.x + threadIdx.x;
-  if (j >= n)
-    return;
+  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= n) return;
   for (int i = 0; i < m; ++i) {
     float sum = 0.0f;
-    for (int k = 0; k < w; ++k) {
-      sum += A[i * w + k] * B[k * n + j];
+    for (int j = 0; j < w; ++j) {
+      sum += A[i * w + j] * B[j * n + tid];
     }
-    C[i * n + j] = sum;
+    C[i * n + tid] = sum;
   }
 }
 
+const int threads = 32;
 matMulCol<<<(n + threads - 1)/threads, threads>>>(A, B, C, m, w, n);
 ```
 c. Both kernels perform the same total arithmetic and need no synchronization: each output element has exactly one writer. 
 They differ in available parallelism and in the addresses accessed across a warp at the same instruction.  
 For the one row per thread kernel, there are m useful threads, and each computes n outputs. It offers more threads than 
 the column design for a tall matric. Each thread reuses its row of A, and all lanes request the same B element at a given 
-`j, k`. However, neighbouring lanes reads A with stride w and write C with stride n, so those accesses are generally poorly 
+`j, i`. However, neighbouring lanes reads A with stride w and write C with stride n, so those accesses are generally poorly 
 coalesced.  
 For the one column per thread kernel, there are n useful threads, and each computes computes m outputs. It offers more 
-threads for a wide matric. At a given `i, k`, all lanes request the same A element, while neighbouring lanes read adjacent 
+threads for a wide matric. At a given `i, j`, all lanes request the same A element, while neighbouring lanes read adjacent 
 B elements. They also write adjacent C elements, so the B reads and C writes are coalesced.  
 For square, row-major matrices, the column kernel generally has better access pattern. Both designs, however, expose only 
 width useful threads rather than the width * width threads of the one-element-per-thread kernel. That reduces parallelsim 
@@ -235,23 +233,21 @@ one thread to calculate an output vector element.
 
 The host stub below assumes `a`, `B`, and `c` are host pointers and that `B` is stored in row-major order.
 ```cpp
-__global__ void matVecKernel(float *a, float *B, float *c, int N)
+__global__ void matVecKernel(float *a, float *B, float *c, int n)
 {
-  int i = blockIdx.x * blockDim.x + threadIdx.x;
-  if (i >= N) {
-    return;
-  }
+  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= n) return;
   float sum = 0;
-  for (int j = 0; j < N; ++j) {
-    sum += B[i * N + j] * c[j];
+  for (int i = 0; i < n; ++i) {
+    sum += B[tid * n + i] * c[i];
   }
-  a[i] = sum;
+  a[tid] = sum;
 }
 
-cudaError_t matVec(float *a, float *B, float *c, int N)
+cudaError_t matVec(float *a, float *B, float *c, int n)
 {
-  size_t vectorBytes = N *sizeof(float);
-  size_t matrixBytes = vectorBytes * N;
+  size_t vectorBytes = n *sizeof(float);
+  size_t matrixBytes = vectorBytes * n;
   const int threads = 256;
   float *a_d = nullptr, B_d = nullptr, c_d = nullptr;
   cudaMalloc(&a_d, vectorBytes);
@@ -259,7 +255,7 @@ cudaError_t matVec(float *a, float *B, float *c, int N)
   cudaMalloc(&c_d, vectorBytes);
   cudaMemcpy(B_d, B, matrixBytes, cudaMemcpyHostToDevice);
   cudaMemcpy(c_d, c, vectorBytes, cudaMemcpyHostToDevice);
-  matVecKernel<<<(N + threads - 1) / threads, threads>>>(a_d, B_d, c_d, N);
+  matVecKernel<<<(n + threads - 1) / threads, threads>>>(a_d, B_d, c_d, n);
   cudaError_t err = cudaGetLastError();
   if (err == cudaSuccess) {
     cduaMemcpy(a, a_d, vectorBytes, cudaMemcpyDeviceToHost);
@@ -312,7 +308,7 @@ Chapter 4
 Ex4-1. Consider the following CUDA kernel and the corresponding host function that calls it:
 ```cpp
 01 __global__ void foo_kernel(int* a, int* b) {
-02 unsigned int i = blockIdx.x*blockDim.x + threadIdx.x;
+02   unsigned int i = blockIdx.x*blockDim.x + threadIdx.x;
 03   if(threadIdx.x < 40 || threadIdx.x >= 104) {
 04     b[i] = a[i] + 1;
 05   }
@@ -413,7 +409,8 @@ the student could use 16×32 thread blocks (512 threads each) and a 64×32 grid 
 Chapter 5  
 ```cpp
 #define TILE_WIDTH 16
-__global__ void matrixMulKernel(float *A, float *B, float *C, int n, int w, int m)
+
+__global__ void matrixMulKernel(float *A, float *B, float *C, int m, int w, int n)
 {
   __shared__ float Mds[TILE_WIDTH][TILE_WIDTH];
   __shared__ float Nds[TILE_WIDTH][TILE_WIDTH];
@@ -425,12 +422,12 @@ __global__ void matrixMulKernel(float *A, float *B, float *C, int n, int w, int 
   for (int ph = 0; ph < (w + TILE_WIDTH - 1) / TILE_WIDTH; ++ph) {
     int c = ph * TILE_WIDTH + tx;
     int r = ph * TILE_WIDTH + ty;
-    if (row < n && c < w) {
+    if (row < m && c < w) {
       Mds[ty][tx] = A[row * w + c];
     } else {
       Mds[ty][tx] = 0.0f;
     }
-    if (r < w && col < m) {
+    if (r < w && col < n) {
       Nds[ty][tx] = B[r * w + col];
     } else {
       Nds[ty][tx] = 0.0f;
@@ -441,27 +438,243 @@ __global__ void matrixMulKernel(float *A, float *B, float *C, int n, int w, int 
     }
     __syncthreads();
   }
-  if (row < n && col < m) {
-    C[row * m + col] = sum;
+  if (row < m && col < n) {
+    C[row * n + col] = sum;
   }
+}
+
+dim3 dimBlock(TILE_WIDTH, TILE_WIDTH, 1);
+dim3 dimGrid((n  + TILE_WIDTH - 1) / TILE_WIDTH, (m + TILE_WIDTH - 1) / TILE_WIDTH, 1);
+matrixMulKernel<<<dimGrid, dimBlock>>>(A_d, B_d, C_d, m, w, n);
+
+
+__global__ void matrixTransKernel(float* A, int width)
+{
+  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  if (tid >= width * (width - 1)/2) return;
+  int row = tid / width;
+  int col = tid % width;
+  if (col <= row) {
+    row = n - 2 - row;
+    col = n - 1 - col;
+  }
+  float tmp = A[row * width + col];
+  A[row * width + col] = A[col * width + row];
+  A[col * width + row] = tmp;
+}
+
+size_t total = width * (width - 1) / 2; //width >= 2
+matrixTransKernel<<<(total + threads - 1)/threads, threads>>>(A, width);
+
+
+#define TILE_DIM 16
+
+__global__ void matrixTiledTransKernel(float* A, int width)
+{
+  __shared__ float tileA[TILE_DIM][TILE_DIM+1];
+  __shared__ float tileB[TILE_DIM][TILE_DIM+1];
+  int n = (width + TILE_DIM - 1) / TILE_DIM + 1;
+  int row = blockIdx.x / n;
+  int col = blockIdx.x % n;
+  if (col <= row) {
+    row = n - 2 - row;
+    col = n - 1 - col;
+  }
+  --col;
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  bool diagonal = (row == col);
+  int rowA = row * TILE_DIM + ty;
+  int colA = col * TILE_DIM + tx;
+  int rowB = col * TILE_DIM + ty;
+  int colB = row * TILE_DIM + tx;
+  if (rowA < width && colA < width) {
+    tileA[ty][tx] = A[rowA * width + colA];
+  }
+  if (!diagonal && rowB < width && colB < width) {
+    tileB[ty][tx] = A[rowB * width + colB];
+  }
+  __syncthreads();
+  if (rowB < width && colB < width) {
+    A[rowB * width + colB] = tileA[tx][ty];
+  }
+  if (!diagonal && rowA < width && colA < width) {
+    A[rowA * width + colA] = tileB[tx][ty];
+  }
+}
+
+int numTiles = (width + TILE_DIM - 1) / TILE_DIM; //width >= 2
+dim3 threads(TILE_DIM, TILE_DIM, 1);
+matrixTiledTransKernel<<<numTiles * (numTiles + 1)/2, threads>>>(A, width);
+
+
+__device__ size_t transposeIndex(int idx, int m, int n)
+{
+  return (idx % n) * m + idx / n;
 }
 
 __global__ void matrixTransKernel(float* A, int m, int n)
 {
-  __shared__ float blockA[TILE_WIDTH][TILE_WIDTH];
-  int tx = threadIdx.x;
-  int ty = threadIdx.y;
-  int row0 = blockIdx.y * TILE_WIDTH;
-  int col0 = blockIdx.x * TILE_WIDTH;
-  int row = row0 + ty;
-  int col = col0 + tx;
-  if (row < m && col < n) {
-    blockA[ty][tx] = A[row * n + col];
+  int tid = blockIdx.x * blockDim.x + threadIdx.x;
+  int total = m * n;
+  if (tid >= total) return;
+  int next = transposeIndex(tid, m, n);
+  if (next == tid) return;
+  while (next > tid) {
+    next = tranposeIndex(next, m, n);
+  }
+  if (next < tid) return;
+  //now next == tid, and rotate the entir cycle
+  float tmp = A[tid];
+  int current = tid;
+  do {
+    next = transposeIndex(current, m, n);
+    float val = A[next];
+    A[next] = tmp;
+    tmp = val;
+    current = next;
+  } while (current != tid);
+}
+
+matrixmatrixTransKernel<<<(m*n + threads - 1)/threads, threads>>>(A, m, n);
+
+
+constexpr int BLOCK_SIZE = 256;
+
+__global__ void RowPermutation1(float* A, int M, int N, int b)
+{
+  extern __shared__ float buffer[];
+  int row = blockIdx.x;
+  int tid = threadIdx.x;
+  float* rowPtr = A + row * N;
+  // Global memory -> permuted shared memory
+  for (int j = tid; j < N; j += blockDim.x) {
+    int k = (M * j + row + j / b) % N;
+    buffer[k] = rowPtr[j];
   }
   __syncthreads();
-  if (row < m && col < n && row0 + tx < m && col0 + ty < n) {
-    A[row * n + col] = blockA[tx][ty];
+  // Shared memory -> global memory
+  for (int j = tid; j < N; j += blockDim.x) {
+    rowPtr[j] = buffer[j];
   }
+}
+
+template<int TILE_W>
+__global__ void ColumnPermutation(float* A, int M, int N, int a)
+{
+  extern __shared__ float tile[];
+  int tid = threadIdx.x;
+  int colStart = blockIdx.x * TILE_W;
+  int tileElements = M * TILE_W;
+  for (int p = tid; p < tileElements; p += blockDim.x) {
+    int row = p / TILE_W;
+    int x   = p % TILE_W;
+    int col = colStart + x;
+    if (col < N) {
+      tile[p] = A[row * N + col];
+    }
+  }
+  __syncthreads();
+  // Column permutation
+  for (int p = tid; p < tileElements; p += blockDim.x) {
+    int row = p / TILE_W;
+    int x   = p % TILE_W;
+    int col = colStart + x;
+    if (col < N) {
+      int shift = row / a;
+      int c = col - shift;
+      if (c < 0)
+        c += N;
+      int srcRow = (row * N + c) % M;
+      A[row * N + col] = tile[srcRow * TILE_W + x];
+    }
+  }
+}
+
+__global__ void RowPermutation2(float* A, int M, int N, int a)
+{
+  extern __shared__ float buffer[];
+  int row = blockIdx.x;
+  int tid = threadIdx.x;
+  float* rowPtr = A + row * N;
+  int shift = row / a;
+  for (int j = tid; j < N; j += blockDim.x) {
+    buffer[j] = rowPtr[j];
+  }
+  __syncthreads();
+  // Cyclic rotation
+  for (int j = tid; j < N; j += blockDim.x) {
+    int srcCol = j + shift;
+    if (srcCol >= N)
+      srcCol -= N;
+    rowPtr[j] = buffer[srcCol];
+  }
+}
+
+template<int TILE_W>
+__global__ void LaunchColumnPermutation(float* A, int M, int N, int a)
+{
+  int blocks = (N + TILE_W - 1) / TILE_W;
+  size_t sharedBytes = M * TILE_W * sizeof(float);
+  ColumnPermutation<TILE_W><<<blocks, BLOCK_SIZE, sharedBytes>>>(A, M, N, a);
+}
+
+__global__ cudaError_t TransposeInPlace(float* A, int M, int N)
+{
+  if (M == 1 || N == 1)
+    return cudaSuccess;
+  int g = std::gcd(M, N);
+  int a = M / g;
+  int b = N / g;
+  // Get default per-block shared-memory limit
+  int device;
+  int sharedLimit;
+  cudaError_t err = cudaGetDevice(&device);
+  err = cudaDeviceGetAttribute(&sharedLimit, cudaDevAttrMaxSharedMemoryPerBlock, device);
+  size_t maxElements = sharedLimit / sizeof(float);
+  // This implementation needs at least one complete row and column to fit.
+  if (N > maxElements || M > maxElements) {
+    return cudaErrorNotSupported;
+  }
+  int tileW = 32;
+  while (tileW > 1 && (M * tileW > maxElements || tileW > N)) {
+    tileW /= 2;
+  }
+  size_t rowSharedBytes = N * sizeof(float);
+  // Stage 1: Row permutation
+  RowPermutation1<<<M, BLOCK_SIZE, rowSharedBytes>>>(A, M, N, b);
+  err = cudaGetLastError();
+  if (err != cudaSuccess)
+    return err;
+  // Stage 2: Column permutation
+  switch (tileW) {
+  case 32:
+    LaunchColumnPermutation<32>(A, M, N, a);
+    break;
+  case 16:
+    LaunchColumnPermutation<16>(A, M, N, a);
+    break;
+  case 8:
+    LaunchColumnPermutation<8>(A, M, N, a);
+    break;
+  case 4:
+    LaunchColumnPermutation<4>(A, M, N, a);
+    break;
+  case 2:
+    LaunchColumnPermutation<2>(A, M, N, a);
+    break;
+  default:
+    LaunchColumnPermutation<1>(A, M, N, a);
+  }
+  err = cudaGetLastError();
+  if (err != cudaSuccess)
+    return err;
+  // Stage 3: Final row permutation
+  if (g > 1) {
+    RowPermutation2<<<M, BLOCK_SIZE, rowSharedBytes>>>(A, M, N, a);
+    err = cudaGetLastError();
+  }
+  return err;
 }
 ```
 
@@ -605,13 +818,12 @@ calls it:
 11   }
 12   b_s[threadIdx.x] = b[i];
 13   __syncthreads();
-14   b[i] = 2.5f*x[0] + 3.7f*x[1] + 6.3f*x[2] + 8.5f*x[3]
-15     + y_s*b_s[threadIdx.x] + b_s[(threadIdx.x + 3)%128];
-16 }
-17 void foo(float* a_d , float* b_d) {
-18   unsigned int N = 1024;
-19   foo_kernel<<<(N + 128 - 1)/128, 128>>>(a_d , b_d);
-20 }
+14   b[i] = 2.5f*x[0] + 3.7f*x[1] + 6.3f*x[2] + 8.5f*x[3] + y_s*b_s[threadIdx.x] + b_s[(threadIdx.x + 3)%128];
+15 }
+16 void foo(float* a_d , float* b_d) {
+17   unsigned int N = 1024;
+18   foo_kernel<<<(N + 128 - 1)/128, 128>>>(a_d , b_d);
+19 }
 ```
 a. How many versions of the variable i are there? (1024/128 \* 128 = 1024)  
 b. How many versions of the array x[] are there? (1024/128 \* 128 = 1024)  
@@ -677,6 +889,8 @@ element into transposed shared memory coordinates `Nds[tx][ty]` so that Nds ends
 The inner dot-product loop can then proceed normally without modification.  
 ```cpp
 #define TILE_WIDTH 16
+
+// N is column-major matrix
 __global__ void matrixMulCornerTurningKernel(float *M, float *N, float *P, int width)
 {
   __shared__ float Mds[TILE_WIDTH][TILE_WIDTH];
@@ -706,6 +920,11 @@ __global__ void matrixMulCornerTurningKernel(float *M, float *N, float *P, int w
     P[(blockIdx.y * TILE_WIDTH + ty) * width + blockIdx.x * TILE_WIDTH + tx] = sum;
   }
 }
+
+dim3 dimBlock(TILE_WIDTH, TILE_WIDTH, 1);
+dim3 dimGrid((width  + TILE_WIDTH - 1) / TILE_WIDTH, (width + TILE_WIDTH - 1) / TILE_WIDTH, 1);
+
+matrixMulCornerTurningKernel<<<dimGrid, dimBlock>>>(M_d, N_d, P_d, width);
 ```
 
 Ex6-3. For tiled matrix multiplication in Chapter 5, out of the possible range of values for BLOCK_SIZE, for what values of 
@@ -762,9 +981,7 @@ __global__ void add_vectors(float* a, float* b, float* c, size_t n)
 constexpr unsigned threads = 256;
 const size_t groups = (n + 3)/4;
 add_vector<<<(groups + threads - 1)/threads, threads>>>(a, b, c, n);
-c
-The float4 accesses require a, b, and c to be 16-byte aligned. Base pointers from `cudaMalloc` satisfy this, and i is always 
-a multiple of four floats, so each vector access preserves that alignment.
+```
 
 Ex6-5. Consider the following shared memory array and access to the array by a block with one warp (32 threads):  
 ```cpp
@@ -789,8 +1006,6 @@ Chapter 7
 #define OUT_TILE_DIM (TILE_DIM - 2 * FILTER_RADIUS)
 
 __constant__ float F[2*FILTER_RADIUS + 1][2*FILTER_RADIUS + 1];
-
-cudaMemcpyToSymbol(F, F_h, (2*FILTER_RADIUS + 1)*(2*FILTER_RADIUS + 1)*sizeof(float));
 
 __global__ void convolution_2D_kernel(float* N, float* F, float *P, int r, int width, int height)
 {
@@ -840,20 +1055,24 @@ __global__ void convolution_tiled_2D_kernel(float* N, float* P, int width, int h
     N_s[threadIdx.y][threadIdx.x] = 0.0;
   }
   __syncthreads();
-  int tileCol = threadIdx.x - FILTER_RADIUS;
-  int tileRow = threadIdx.y - FILTER_RADIUS;
   if (col >= 0 && col < width && row >=0 && row < height) {
-    if (tileCol >= 0 tileCol < OUT_TILE_DIM && tileRow >= 0 && tileRow < OUT_TILE_DIM) {
+    if (threadIdx.x - FILTER_RADIUS >= 0 && threadIdx.x - FILTER_RADIUS < OUT_TILE_DIM && 
+      threadIdx.y - FILTER_RADIUS >= 0 && threadIdx.y - FILTER_RADIUS < OUT_TILE_DIM) {
       float sum = 0.0f;
       for (int i = 0; i < 2 * FILTER_RADIUS + 1; ++i) {
         for (int j = 0; j < 2 * FILTER_RADIUS + 1; ++j) {
-          sum += F[i][j] * N_s[tileRow + i][tileCol + j];
+          sum += F[i][j] * N_s[threadIdx.y - FILTER_RADIUS + i][threadIdx.x - FILTER_RADIUS + j];
         }
       }
       P[row * width + col] = sum;
     }
   }
 }
+
+dim3 dimBlock(TILE_DIM, TILE_DIM, 1);
+dim3 dimGrid((width  + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM, 1);
+
+convolution_tiled_2D_kernel<<<dimGrid, dimBlock>>>(N_d, P_d, width, height);
 
 __global__ void convolution_tiled_2D_kernel(float* N, float* P, int width, int height)
 {
@@ -870,7 +1089,7 @@ __global__ void convolution_tiled_2D_kernel(float* N, float* P, int width, int h
     float sum = 0.0f;
     for (int i = 0; i < 2 * FILTER_RADIUS + 1; ++i) {
       for (int j = 0; j < 2 * FILTER_RADIUS + 1; ++j) {
-        if (threadIdx.x - FILTER_RADIUS + fCol >= 0 && threadIdx.x - FILTER_RADIUS + fCol < TILE_DIM &&
+        if (threadIdx.x - FILTER_RADIUS + j >= 0 && threadIdx.x - FILTER_RADIUS + j < TILE_DIM &&
           threadIdx.y - FILTER_RADIUS + i >= 0 && threadIdx.y - FILTER_RADIUS + i < TILE_DIM) {
           sum += F[i][j] * N_s[threadIdx.y + i][threadIdx.x + j];
         } else {
@@ -884,6 +1103,11 @@ __global__ void convolution_tiled_2D_kernel(float* N, float* P, int width, int h
     P[row * width + col] = sum;
   }
 }
+
+dim3 dimBlock(TILE_DIM, TILE_DIM, 1);
+dim3 dimGrid((width  + TILE_DIM - 1) / TILE_DIM, (height + TILE_DIM - 1) / TILE_DIM, 1);
+
+convolution_tiled_2D_kernel<<<dimGrid, dimBlock>>>(N_d, P_d, width, height);
 ```
 
 Ex7-1. Calculate the y[0] value in Fig. 7.3.  
@@ -999,8 +1223,6 @@ Ex7-9. Revise the 2D kernel in Fig. 7.9 to perform 3D convolution.
 
 __constant__ float F[2*FILTER_RADIUS + 1][2*FILTER_RADIUS + 1][2*FILTER_RADIUS + 1];
 
-cudaMemcpyToSymbol(F, F_h, (2*FILTER_RADIUS + 1)*(2*FILTER_RADIUS + 1)*(2*FILTER_RADIUS + 1)*sizeof(float));
-
 __global__ void convolution_3D_kernel(float* N, float* P, int width, int height, int depth)
 {
   int outX = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1053,16 +1275,15 @@ __global__ void convolution_tiled_3D_kernel(float* N, float* P, int width, int h
     N_s[threadIdx.z][threadIdx.y][threadIdx.x] = 0.0f;
   }
   __syncthreads();
-  int tileCol = (int)threadIdx.x - FILTER_RADIUS;
-  int tileRow = (int)threadIdx.y - FILTER_RADIUS;
-  int tileLayer = (int)threadIdx.z - FILTER_RADIUS;
-  if (tileCol >= 0 && tileCol < OUT_TILE_DIM && tileRow >= 0 && tileRow < OUT_TILE_DIM && tileLayer >= 0 && tileLayer < OUT_TILE_DIM) {
+  if (threadIdx.x - FILTER_RADIUS >= 0 && threadIdx.x - FILTER_RADIUS < OUT_TILE_DIM && 
+    threadIdx.y - FILTER_RADIUS >= 0 && threadIdx.y - FILTER_RADIUS < OUT_TILE_DIM && 
+    threadIdx.z - FILTER_RADIUS >= 0 && threadIdx.z - FILTER_RADIUS < OUT_TILE_DIM) {
     if (col >= 0 && col < width && row >= 0 && row < height && layer >= 0 && layer < depth) {
       float sum = 0.0f;
-      for (int fLayer = 0; fLayer < FILTER_DIM; fLayer++) {
-        for (int fRow = 0; fRow < FILTER_DIM; fRow++) {
-          for (int fCol = 0; fCol < FILTER_DIM; fCol++) {
-            sum += F[fLayer][fRow][fCol] * N_s[tileLayer + fLayer][tileRow + fRow][tileCol + fCol];
+      for (int i = 0; i < FILTER_DIM; ++i) {
+        for (int j = 0; j < FILTER_DIM; ++j) {
+          for (int k = 0; k < FILTER_DIM; ++k) {
+            sum += F[i][j][k] * N_s[threadIdx.z - FILTER_RADIUS + i][threadIdx.y - FILTER_RADIUS + j][threadIdx.x - FILTER_RADIUS + k];
           }
         }
       }
@@ -1074,7 +1295,7 @@ __global__ void convolution_tiled_3D_kernel(float* N, float* P, int width, int h
 dim3 dimBlock(TILE_DIM, TILE_DIM, TILE_DIM);
 dim3 dimGrid((width  + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (depth  + OUT_TILE_DIM - 1) / OUT_TILE_DIM);
 
-convolution_tiled_3D_const_mem_kernel<<<dimGrid, dimBlock>>>(N_d, P_d, width, height, depth);
+convolution_tiled_3D_kernel<<<dimGrid, dimBlock>>>(N_d, P_d, width, height, depth);
 ```
 
 b. Revised Fig. 7.15 — Tiled 3D convolution with cached halo cells  
@@ -1098,20 +1319,18 @@ __global__ void convolution_tiled_3D_kernel(float *N, float *P, int width, int h
   __syncthreads();
   if (col < width && row < height && layer < depth) {
     float sum = 0.0f;
-    for (int fLayer = 0; fLayer < FILTER_DIM; fLayer++) {
-      for (int fRow = 0; fRow < FILTER_DIM; fRow++) {
-        for (int fCol = 0; fCol < FILTER_DIM; fCol++) {
-          int tileCol = (int)threadIdx.x - FILTER_RADIUS + fCol;
-          int tileRow = (int)threadIdx.y - FILTER_RADIUS + fRow;
-          int tileLayer = (int)threadIdx.z - FILTER_RADIUS + fLayer;
-          if (tileCol >= 0 && tileCol < TILE_DIM && tileRow >= 0 && tileRow < TILE_DIM && tileLayer >= 0 && tileLayer < TILE_DIM) {
-            sum += F[fLayer][fRow][fCol] * N_s[tileLayer][tileRow][tileCol];
+    for (int i = 0; i < FILTER_DIM; ++i) {
+      for (int j = 0; j < FILTER_DIM; ++j) {
+        for (int k = 0; k < FILTER_DIM; ++k) {
+          if (threadIdx.x - FILTER_RADIUS + k >= 0 && threadIdx.x - FILTER_RADIUS + k < TILE_DIM && 
+            threadIdx.y - FILTER_RADIUS + j >= 0 && threadIdx.y - FILTER_RADIUS + j < TILE_DIM && 
+            threadIdx.z - FILTER_RADIUS + i >= 0 && threadIdx.z - FILTER_RADIUS + i < TILE_DIM) {
+            sum += F[i][j][k] * N_s[threadIdx.z - FILTER_RADIUS + i][threadIdx.y - FILTER_RADIUS + j][threadIdx.x - FILTER_RADIUS + k];
           } else {
-            int inCol = col - FILTER_RADIUS + fCol;
-            int inRow = row - FILTER_RADIUS + fRow;
-            int inLayer = layer - FILTER_RADIUS + fLayer;
-            if (inCol >= 0 && inCol < width && inRow >= 0 && inRow < height && inLayer >= 0 && inLayer < depth) {
-              sum += F[fLayer][fRow][fCol] * N[(inLayer * height + inRow) * width + inCol];
+            if (col - FILTER_RADIUS + k >= 0 && col - FILTER_RADIUS + k < width && 
+              row - FILTER_RADIUS + j >= 0 && row - FILTER_RADIUS + j < height && 
+              layer - FILTER_RADIUS + i >= 0 && layer - FILTER_RADIUS + i < depth) {
+              sum += F[i][j][k] * N[((layer - FILTER_RADIUS + i) * height + row - FILTER_RADIUS + j) * width + col - FILTER_RADIUS + k];
             }
           }
         }
@@ -1135,43 +1354,38 @@ including its halo. To load it, thread tid starts at input-tile index tid and ad
 This covers every input-tile element exactly once while preserving Fig. 7.12’s zero padding and constant-memory filter.
 ```cpp
 constexpr int FILTER_RADIUS = 2;
-constexpr int FILTER_WIDTH = 2 * FILTER_RADIUS + 1;
 constexpr int TILE_DIM = 32;
 constexpr int OUT_TILE_DIM = TILE_DIM - 2 * FILTER_RADIUS;
 
-__constant__ float F[FILTER_WIDTH][FILTER_WIDTH];
-
-dim3 block(OUT_FILE_DIM, OUT_TILE_DIM);
-dim3 grid((width + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM);
-convolution_tiled_2d<<<grid, block>>>(d_N, d_P, width, height);
+__constant__ float F[2 * FILTER_RADIUS + 1][2 * FILTER_RADIUS + 1];
 
 __global__ void convolution_tiled_2D(const float* N, float* P, int width, int height)
 {
   __shared__ float tile[TILE_DIM][TILE_DIM];
-  int tx = threadIdx.x;
-  int ty = threadIdx.y;
-  int x0 = blockIdx.x * OUT_TILE_DIM;
-  int y0 = blockIdx.x * OUT_TILE_DIM;
-  int tid = ty * OUT_TILE_DIM + tx;
+  int tid = threadIdx.y * OUT_TILE_DIM + threadIdx.x;
   for (int i = tid;  i < TILE_DIM * TILE_DIM; i += OUT_TILE_DIM * OUT_TILE_DIM) {
-    int sy = i / TILE_DIM;
-    int sx = i % TILE_DIM;
-    int y = y0 - FILTER_RADIUS + sy;
-    int x = x0 - FILTER_RADIUS + sx;
-    tile[sy][sx] = (y >= 0 && y < height && x >= 0 && x < width) ? N[y * width + x] : 0.0f;
+    int y = blockIdx.y * OUT_TILE_DIM - FILTER_RADIUS + i / TILE_DIM;
+    int x = blockIdx.x * OUT_TILE_DIM - FILTER_RADIUS + i % TILE_DIM;
+    if (y >= 0 && y < height && x >= 0 && x < width) {
+      tile[i / TILE_DIM][i % TILE_DIM] = N[y * width + x];
+    } else {
+      tile[i / TILE_DIM][i % TILE_DIM] = 0.0f;
+    }
   }
   __syncthreads();
-  int x = x0 + tx;
-  int y = y0 + ty;
-  if (x >= width || y >= height) {
-    return;
-  }
+  int x = blockIdx.x * OUT_TILE_DIM + threadIdx.x;
+  int y = blockIdx.y * OUT_TILE_DIM + threadIdx.y;
+  if (x >= width || y >= height) return;
   float sum = 0.0f;
-  for (int fy = 0; fy < FILTER_WIDTH; ++fy) {
-    for (int fx = 0; fx < FILTER_WIDTH; ++fx) {
-      sum += F[fy][fx] * tile[ty + fy][tx + fx];
+  for (int i = 0; i < 2 * FILTER_RADIUS + 1; ++i) {
+    for (int j = 0; j < 2 * FILTER_RADIUS + 1; ++j) {
+      sum += F[i][j] * tile[threadIdx.y + i][threadIdx.x + j];
     }
   }
   P[y * width + x] = sum;
 }
+
+dim3 block(OUT_FILE_DIM, OUT_TILE_DIM, 1);
+dim3 grid((width + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM, 1);
+convolution_tiled_2d<<<grid, block>>>(d_N, d_P, width, height);
 ```
