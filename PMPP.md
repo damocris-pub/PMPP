@@ -1347,9 +1347,9 @@ convolution_tiled_3D_kernel<<<dimGrid, dimBlock>>>(N_d, P_d, width, height, dept
 ```
 
 Ex7-11. Revise the tiled 2D kernel in Fig. 7.12 to use as many threads per block as the output tile size, and have each thread 
-load multiple elements when loading the input tile to shared memory.  
+load multiple elements when loading the input tile to shared memory. Repeat the same questions for 3D convolution. 
 
-Launch an `OUT_TILE_DIM × OUT_TILE_DIM` block so each thread owns one output element. Keep the larger input tile in shared memory, 
+a. Launch an `OUT_TILE_DIM × OUT_TILE_DIM` block so each thread owns one output element. Keep the larger input tile in shared memory, 
 including its halo. To load it, thread tid starts at input-tile index tid and advances by the number of threads in the block. 
 This covers every input-tile element exactly once while preserving Fig. 7.12’s zero padding and constant-memory filter.
 ```cpp
@@ -1359,15 +1359,15 @@ constexpr int OUT_TILE_DIM = TILE_DIM - 2 * FILTER_RADIUS;
 
 __constant__ float F[2 * FILTER_RADIUS + 1][2 * FILTER_RADIUS + 1];
 
-__global__ void convolution_tiled_2D(const float* N, float* P, int width, int height)
+__global__ void convolution_tiled_2D_kernel(const float* N, float* P, int width, int height)
 {
   __shared__ float tile[TILE_DIM][TILE_DIM];
   int tid = threadIdx.y * OUT_TILE_DIM + threadIdx.x;
   for (int i = tid;  i < TILE_DIM * TILE_DIM; i += OUT_TILE_DIM * OUT_TILE_DIM) {
-    int y = blockIdx.y * OUT_TILE_DIM - FILTER_RADIUS + i / TILE_DIM;
-    int x = blockIdx.x * OUT_TILE_DIM - FILTER_RADIUS + i % TILE_DIM;
-    if (y >= 0 && y < height && x >= 0 && x < width) {
-      tile[i / TILE_DIM][i % TILE_DIM] = N[y * width + x];
+    int in_y = blockIdx.y * OUT_TILE_DIM - FILTER_RADIUS + i / TILE_DIM;
+    int in_x = blockIdx.x * OUT_TILE_DIM - FILTER_RADIUS + i % TILE_DIM;
+    if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
+      tile[i / TILE_DIM][i % TILE_DIM] = N[in_y * width + in_x];
     } else {
       tile[i / TILE_DIM][i % TILE_DIM] = 0.0f;
     }
@@ -1387,5 +1387,52 @@ __global__ void convolution_tiled_2D(const float* N, float* P, int width, int he
 
 dim3 block(OUT_FILE_DIM, OUT_TILE_DIM, 1);
 dim3 grid((width + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM, 1);
-convolution_tiled_2d<<<grid, block>>>(d_N, d_P, width, height);
+convolution_tiled_2D_kernel<<<grid, block>>>(d_N, d_P, width, height);
+```
+
+b. Launch an `OUT_TILE_DIM × OUT_TILE_DIM × OUT_TILE_DIM` block so each thread owns one output element. Keep the larger input 
+tile in shared memory, including its halo. To load it, thread tid starts at input-tile index tid and advances by the number of 
+threads in the block. This covers every input-tile element exactly once while preserving Fig. 7.12’s zero padding and 
+constant-memory filter.
+```cpp
+constexpr int FILTER_RADIUS = 2;
+constexpr int OUT_TILE_DIM = 8;
+constexpr int TILE_DIM = OUT_TILE_DIM + 2 * FILTER_RADIUS;
+
+// Store the filter in constant memory
+__constant__ float F[2 * FILTER_RADIUS + 1][2 * FILTER_RADIUS + 1][2 * FILTER_RADIUS + 1];
+
+__global__ void convolution_tiled_3D_kernel(float* N, float* P, int width, int height, int depth)
+{
+  __shared__ float N_s[TILE_DIM][TILE_DIM][TILE_DIM];
+  int x = blockIdx.x * OUT_TILE_DIM + threadIdx.x;
+  int y = blockIdx.y * OUT_TILE_DIM + threadIdx.y;
+  int z = blockIdx.z * OUT_TILE_DIM + threadIdx.z;
+  int tid = threadIdx.z * OUT_TILE_DIM * OUT_TILE_DIM + threadIdx.y * OUT_TILE_DIM + threadIdx.x;
+  for (int i = tid; i < TILE_DIM * TILE_DIM * TILE_DIM; i += OUT_TILE_DIM * OUT_TILE_DIM * OUT_TILE_DIM) {
+    int in_x = blockIdx.x * OUT_TILE_DIM + i % TILE_DIM - FILTER_RADIUS;
+    int in_y = blockIdx.y * OUT_TILE_DIM + (i / TILE_DIM) % TILE_DIM - FILTER_RADIUS;
+    int in_z = blockIdx.z * OUT_TILE_DIM + i / (TILE_DIM * TILE_DIM) - FILTER_RADIUS;
+    if (in_x >= 0 && in_x < width && in_y >= 0 && in_y < height && in_z >= 0 && in_z < depth) {
+      N_s[i / (TILE_DIM * TILE_DIM)][(i / TILE_DIM) % TILE_DIM][i % TILE_DIM] = N[(in_z * height + in_y) * width + in_x];
+    } else {
+      N_s[i / (TILE_DIM * TILE_DIM)][(i / TILE_DIM) % TILE_DIM][i % TILE_DIM] = 0.0f;
+    }
+  }
+  __syncthreads();
+  if (x >= width || y >= height || z >= depth) return;
+  float sum = 0.0f;
+  for (int i = 0; i < 2 * FILTER_RADIUS + 1; ++i) {
+    for (int j = 0; j < 2 * FILTER_RADIUS + 1; ++j) {
+      for (int k = 0; k < 2 * FILTER_RADIUS + 1; ++k) {
+        sum += F[i][j][k] * N_s[threadIdx.z + i][threadIdx.y + j][threadIdx.x + k];
+      }
+    }
+  }
+  P[(z * height + y) * width + x] = sum;
+}
+
+dim3 dimBlock(OUT_TILE_DIM, OUT_TILE_DIM, OUT_TILE_DIM);
+dim3 dimGrid((width + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (depth + OUT_TILE_DIM - 1) / OUT_TILE_DIM);
+convolution_tiled_3D_kernel<<<dimGrid, dimBlock>>>(d_N, d_P, width, height, depth);
 ```
