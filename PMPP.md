@@ -762,7 +762,7 @@ __global__ void add_vectors(float* a, float* b, float* c, size_t n)
 constexpr unsigned threads = 256;
 const size_t groups = (n + 3)/4;
 add_vector<<<(groups + threads - 1)/threads, threads>>>(a, b, c, n);
-```
+c
 The float4 accesses require a, b, and c to be 16-byte aligned. Base pointers from `cudaMalloc` satisfy this, and i is always 
 a multiple of four floats, so each vector access preserves that alignment.
 
@@ -780,3 +780,398 @@ d. stride = 16  (access bank 0, 16, extra 15 conflicts)
 e. stride = 12  (access bank 0, 4, 8, 12, 16, 20, 24, 28, extra 3 conflicts)  
 f. stride = 8  (access bank 0, 8, 16, 24, extra 7 conflicts)  
 g. stride = 7  (access bank 0~31, 0 conflict)  
+
+
+Chapter 7  
+```cpp
+#define FILTER_RADIUS 2
+#define TILE_DIM 32
+#define OUT_TILE_DIM (TILE_DIM - 2 * FILTER_RADIUS)
+
+__constant__ float F[2*FILTER_RADIUS + 1][2*FILTER_RADIUS + 1];
+
+cudaMemcpyToSymbol(F, F_h, (2*FILTER_RADIUS + 1)*(2*FILTER_RADIUS + 1)*sizeof(float));
+
+__global__ void convolution_2D_kernel(float* N, float* F, float *P, int r, int width, int height)
+{
+  int outX = blockIdx.x * blockDim.x + threadIdx.x;
+  int outY = blockIdx.y * blockDim.y + threadIdx.y;
+  if (outX >= width || outY >= height) return;
+  int d = 2 * r + 1;
+  float sum = 0.0f;
+  for (int i = 0; i < d; ++i) {
+    int inY = outY - r + i;
+    if (inY < 0 || inY >= height) continue;
+    for (int j = 0; j < d; ++j) {
+      int inX = outX - r + i;
+      if (inX < 0 || inX >= width) continue;
+      sum += F[i * d + j] * N[inY * width + inX];
+    }
+  }
+  P[outY * width + outX] = sum;
+}
+
+__global__ void convolution_2D_kernel(float* N, float* P, int width, int height)
+{
+  int outX = blockIdx.x * blockDim.x + threadIdx.x;
+  int outY = blockIdx.y * blockDim.y + threadIdx.y;
+  if (outX >= width || outY >= height) return;
+  float sum = 0.0f;
+  for (int i = 0; i < 2 * FILTER_RADIUS + 1; ++i) {
+    int inY = outY - FILTER_RADIUS + i;
+    if (inY < 0 || inY >= height) continue;
+    for (int j = 0; j < 2 * FILTER_RADIUS + 1; ++j) {
+      int inX = outX - FILTER_RADIUS + j;
+      if (inX < 0 || inX >= width) continue;
+      sum += F[i][j] * N[inY * width + inX];
+    }
+  }
+  P[outY * width + outX] = sum;
+}
+
+__global__ void convolution_tiled_2D_kernel(float* N, float* P, int width, int height)
+{
+  int col = blockIdx.x * OUT_TILE_DIM + threadIdx.x - FILTER_RADIUS;
+  int row = blockIdx.y * OUT_TILE_DIM + threadIdx.y - FILTER_RADIUS;
+  __shared__ float N_s[TILE_DIM][TILE_DIM];
+  for (row >= 0 && row < height && col >= 0 && col < width) {
+    N_s[threadIdx.y][threadidx.x] = N[row * width + col];
+  } else {
+    N_s[threadIdx.y][threadIdx.x] = 0.0;
+  }
+  __syncthreads();
+  int tileCol = threadIdx.x - FILTER_RADIUS;
+  int tileRow = threadIdx.y - FILTER_RADIUS;
+  if (col >= 0 && col < width && row >=0 && row < height) {
+    if (tileCol >= 0 tileCol < OUT_TILE_DIM && tileRow >= 0 && tileRow < OUT_TILE_DIM) {
+      float sum = 0.0f;
+      for (int i = 0; i < 2 * FILTER_RADIUS + 1; ++i) {
+        for (int j = 0; j < 2 * FILTER_RADIUS + 1; ++j) {
+          sum += F[i][j] * N_s[tileRow + i][tileCol + j];
+        }
+      }
+      P[row * width + col] = sum;
+    }
+  }
+}
+
+__global__ void convolution_tiled_2D_kernel(float* N, float* P, int width, int height)
+{
+  int col = blockIdx.x * TILE_DIM + threadIdx.x;
+  int row = blockIdx.y * TILE_DIM + threadIdx.y;
+  __shared__ float N_s[TILE_DIM][TILE_DIM];
+  if (row < height && col < width) {
+    N_s[threadIdx.y][threadIdx.x] = N[row * width + col];
+  } else {
+    N_s[threadIdx.y][threadIdx.x] = 0.0f;
+  }
+  __syncthreads();
+  if (col < width && row < width) {
+    float sum = 0.0f;
+    for (int i = 0; i < 2 * FILTER_RADIUS + 1; ++i) {
+      for (int j = 0; j < 2 * FILTER_RADIUS + 1; ++j) {
+        if (threadIdx.x - FILTER_RADIUS + fCol >= 0 && threadIdx.x - FILTER_RADIUS + fCol < TILE_DIM &&
+          threadIdx.y - FILTER_RADIUS + i >= 0 && threadIdx.y - FILTER_RADIUS + i < TILE_DIM) {
+          sum += F[i][j] * N_s[threadIdx.y + i][threadIdx.x + j];
+        } else {
+          if (row - FILTER_RADIUS + i >= 0 && row -FILTER_RADIUS + i < height && 
+            col - FILTER_RADIUS + j >= 0 && col - FILTER_RADIUS + j < width) {
+            sum += F[i][j] * N[(row - FILTER_RADIUS + i) * width + col - FILTER_RADIUS + j];
+          }
+        }
+      }
+    }
+    P[row * width + col] = sum;
+  }
+}
+```
+
+Ex7-1. Calculate the y[0] value in Fig. 7.3.  
+
+Centering the filter at x[0] and using zero padding on the left gives the input window {0,0,8,2,5}. Thus,
+$y[0] = 1*0 + 3*0 + 5*8 + 3*2 + 1*5 = 51$
+
+Ex7-2. Consider performing a 1D convolution on array N = {4, 1, 3, 2, 3} with filter F = {2, 1, 4}. What is the resulting 
+output array?  
+
+With zero padding at both ends and the filter applied left to right as given, the output is {8, 21, 13, 20, 7}.  
+
+Ex7-3. What do you think the following 1D convolution filters are doing?  
+a. [0, 1, 0]
+b. [0, 0, 1]  
+c. [1, 0, 0]  
+d. [−1/2 , 0, 1/2]  
+e. [1/3, 1/3, 1/3]  
+
+a. Leaves the signal unchanged.  
+b. Shifting the signal one sample left.  
+c. Shifting the signal one sample right.  
+d. Estimates the local slope: positive for a rise, negative for a fall.  
+e. Smooths the signal with a three-sample moving average.  
+
+Ex7-4. Consider performing a 1D convolution on an array of size N with a filter of size M:  
+a. How many ghost cells are there in total?  
+b. How many multiplications are performed if ghost cells are treated as multiplications (by 0)?  
+c. How many multiplications are performed if ghost cells are not treated as multiplications?  
+
+Assume a centered filter of odd size M ≤ N, with zero-padding so the convolution produces N outputs.  
+a. $M - 1$ distinct ghost cells: (M-1)/2 on each end of the array.  
+b. $N \times M$ multiplications if products with ghost cells are counted: each of the N outputs uses all M filter taps.  
+c. $N \times M - (M^2 - 1)/4$ multiplications if those products are skipped. 
+
+Ex7-5. Consider performing a 2D convolution on a square matrix of size N × N with a square filter of size M × M:  
+a. How many ghost cells are there in total?  
+b. How many multiplications are performed if ghost cells are treated as multiplications (by 0)?  
+c. How many multiplications are performed if ghost cells are not treated as multiplications?  
+
+Assume a centered filter of odd size M ≤ N, with zero-padding so the convolution produces N × N outputs.  
+a. $(M + 2N - 1)(M - 1)$ distinct ghost cells: the padded matrix has side length N+M-1, so the ghost cell is $(N+M-1)^2 - N^2$   
+b. $(N \times M)^2$ multiplications if products with ghost cells are counted: each of the $N^2$ outputs uses all $M^2$ 
+filter taps.  
+c. $(N \times M - (M^2-1)/4)^2$ multiplications if those products are skipped.  
+
+Ex7-6. Consider performing a 2D convolution on a rectangular matrix of size $N_1 \times N_2$ with a rectangular filter of size 
+$M_1 \times M_2$:  
+a. How many ghost cells are there in total?  
+b. How many multiplications are performed if ghost cells are treated as multiplications (by 0)?  
+c. How many multiplications are performed if ghost cells are not treated as multiplications?  
+
+Assume the input is $N_1 \times N_2$, the filter is $M_1 \times M_2$, and the convolution produces one output per input cell 
+using zero padding. For a centered, odd-sized filter, let $r_i=(M_i-1)/2$ be its radius in dimension i, and assume $M_i \le N_i$.  
+a. Padding adds $r_i$ cells on each side in dimension i, so the ghost-cell count is the padded area minus the input area:
+$(N_1 + 2r_1)(N_2 + 2r_2) - N_1 \times N_2 = N_1(M_2 - 1) + N_2(M_1 - 1) + (M_1 - 1)(M_2 - 1)$.  
+b. Each of the $N_1 \times N_2$ outputs uses all $M_1 \times M_2$ filter entries, so total multiplication is 
+$N_1 \times M_1 \times N_2 \times M_2$.  
+c. There are $N_i \times M_i$ output-position/filter-offset pairs. Each end contributes $r_i(r_i + 1)/2$ out-of-bounds pairs, 
+leaving \(N_iM_i-r_i(r_i+1)\) valid pairs. A 2D multiplication is valid when both coordinates are in bounds, so the count is
+$(N_1 \times M_1 - (M_1^2 - 1)/4)(N_2 \times M_2 - (M_2^2 - 1)/4)$.  
+
+Ex7-7. Consider performing a 2D tiled convolution with the kernel shown in Fig. 7.12 on an array of size N × N with a filter of 
+size M × M using an output tile of size T × T.  
+a. How many thread blocks are needed?  
+b. How many threads are needed per block?  
+c. How much shared memory is needed per block?  
+d. Repeat the same questions if you were using the kernel in Fig. 7.15.  
+
+a. Thread blocks is $⌈N/T⌉^2$. For an N × N output, each block covers a T × T tile, with a partial tile at the edge if needed.  
+b. Threads per block is $(T+M-1)^2$. The kernel uses one thread per input-tile element. To compute T adjacent outputs along 
+one dimension, the block needs T+M-1 inputs along that dimension, including the halo.  
+c. Shared memory per block is $(T+M-1)^2$ input elements, or $4(T+M-1)^2$ bytes for 32-bit floats. The filter is in constant 
+memory, so it does not count toward shared memory.  
+d. Thread blocks is $⌈N/T⌉^2$. Each block covers one T × T output tile including any partial edge tile.  
+   Threads per block is $T^2$. The block launches one thread per output tile position, even for partial edge tiles.  
+   Shared memory per block is $T^2$ floats, or $4T^2$ bytes. The kernel stores only the T × T input tile in shared memory. It 
+   reads in-bounds halo elements from global memory and keeps the M × M filter in constant memory, so M does not affect the 
+   shared-memory requirement.  
+
+Ex7-8. Revise the 2D kernel in Fig. 7.7 to perform 3D convolution.  
+
+```cpp
+__global__ void convolution_3D_kernel(float* N, float* F, float* P, int r, int width, int height, int depth)
+{
+  int outX = blockIdx.x * blockDim.x + threadIdx.x;
+  int outY = blockIdx.y * blockDim.y + threadIdx.y;
+  int outZ = blockIdx.z * blockDim.z + threadIdx.z;
+  if (outX >= width || outY >= height || outZ >= depth) return;
+  const int d = 2 * r + 1;
+  float sum = 0.0f;
+  for (int i = 0; i < d; ++i) {
+    int inZ = outZ - r + i;
+    if (inZ < 0 || inZ >= depth) continue;
+    for (int j = 0; j < d; ++j) {
+      int inY = outY - r + j;
+      if (inY < 0 || inY >= height) continue;
+      for (int k = 0; k < d; ++k) {
+        int inX = outX - r + k;
+        if (inX < 0 || inX >= width) continue;
+        sum += F[(i * d + j) * d + k] * N[(inZ * height + inY) * width + inX];
+      }
+    }
+  }
+  P[(outZ * height + outY) * width + outX] = sum;
+}
+```
+
+Ex7-9. Revise the 2D kernel in Fig. 7.9 to perform 3D convolution.  
+
+```cpp
+#define FILTER_RADIUS 2
+
+__constant__ float F[2*FILTER_RADIUS + 1][2*FILTER_RADIUS + 1][2*FILTER_RADIUS + 1];
+
+cudaMemcpyToSymbol(F, F_h, (2*FILTER_RADIUS + 1)*(2*FILTER_RADIUS + 1)*(2*FILTER_RADIUS + 1)*sizeof(float));
+
+__global__ void convolution_3D_kernel(float* N, float* P, int width, int height, int depth)
+{
+  int outX = blockIdx.x * blockDim.x + threadIdx.x;
+  int outY = blockIdx.y * blockDim.y + threadIdx.y;
+  int outZ = blockIdx.z * blockDim.z + threadIdx.z;
+  if (outX >= width || outY >= height || outZ >= depth) return;
+  float sum = 0.0f;
+  for (int i = 0; i < 2 * FILTER_RADIUS + 1; ++i) {
+    int inZ = outZ - FILTER_RADIUS + i;
+    if (inZ < 0 || inZ >= depth) continue;
+    for (int j = 0; j < 2 * FILTER_RADIUS + 1; ++j) {
+      int inY = outY - FILTER_RADIUS + j;
+      if (inY < 0 || inY >= height) continue;
+      for (int k = 0; k < 2 * FILTER_RADIUS + 1; ++k) {
+        int inX = outX - FILTER_RADIUS + k;
+        if (inX < 0 || inX >= width) continue;
+        sum += F[i][j][k] * N[(inZ * height + inY) * width + inX];
+      }
+    }
+  }
+  P[(outZ * height + outY) * width + outX] = sum;
+}
+```
+
+Ex7-10. Revise the tiled 2D kernel in Fig. 7.12 and Fig. 7.15 to perform 3D convolution.  
+
+For a 3D input of dimensions `width × height × depth`, the convolution is 
+$P[z][y][x] = \sum_{k=-r}^{r} \sum_{j=-r}^{r} \sum_{i=-r}^{r} N[z+k][y+j][x+i]\, F[k+r][j+r][i+r]$ 
+where r is the filter radius. Zero padding is used at the boundaries.  
+a. Revised Fig. 7.12 — Tiled 3D convolution with halo cells  
+In this approach, the input tile includes halo cells. All threads participate in loading the input tile into shared memory, 
+but only threads corresponding to the output tile perform convolution.  
+```cpp
+#define FILTER_RADIUS 2
+#define FILTER_DIM (2 * FILTER_RADIUS + 1)
+#define TILE_DIM 8
+#define OUT_TILE_DIM (TILE_DIM - 2 * FILTER_RADIUS)
+
+__constant__ float F[FILTER_DIM][FILTER_DIM][FILTER_DIM];
+
+__global__ void convolution_tiled_3D_kernel(float* N, float* P, int width, int height, int depth)
+{
+  int col = blockIdx.x * OUT_TILE_DIM + threadIdx.x - FILTER_RADIUS;
+  int row = blockIdx.y * OUT_TILE_DIM + threadIdx.y - FILTER_RADIUS;
+  int layer = blockIdx.z * OUT_TILE_DIM + threadIdx.z - FILTER_RADIUS;
+  __shared__ float N_s[TILE_DIM][TILE_DIM][TILE_DIM];
+  if (col >= 0 && col < width && row >= 0 && row < height && layer >= 0 && layer < depth) {
+    N_s[threadIdx.z][threadIdx.y][threadIdx.x] = N[(layer * height + row) * width + col];
+  } else {
+    N_s[threadIdx.z][threadIdx.y][threadIdx.x] = 0.0f;
+  }
+  __syncthreads();
+  int tileCol = (int)threadIdx.x - FILTER_RADIUS;
+  int tileRow = (int)threadIdx.y - FILTER_RADIUS;
+  int tileLayer = (int)threadIdx.z - FILTER_RADIUS;
+  if (tileCol >= 0 && tileCol < OUT_TILE_DIM && tileRow >= 0 && tileRow < OUT_TILE_DIM && tileLayer >= 0 && tileLayer < OUT_TILE_DIM) {
+    if (col >= 0 && col < width && row >= 0 && row < height && layer >= 0 && layer < depth) {
+      float sum = 0.0f;
+      for (int fLayer = 0; fLayer < FILTER_DIM; fLayer++) {
+        for (int fRow = 0; fRow < FILTER_DIM; fRow++) {
+          for (int fCol = 0; fCol < FILTER_DIM; fCol++) {
+            sum += F[fLayer][fRow][fCol] * N_s[tileLayer + fLayer][tileRow + fRow][tileCol + fCol];
+          }
+        }
+      }
+      P[(layer * height + row) * width + col] = sum;
+    }
+  }
+}
+
+dim3 dimBlock(TILE_DIM, TILE_DIM, TILE_DIM);
+dim3 dimGrid((width  + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (depth  + OUT_TILE_DIM - 1) / OUT_TILE_DIM);
+
+convolution_tiled_3D_const_mem_kernel<<<dimGrid, dimBlock>>>(N_d, P_d, width, height, depth);
+```
+
+b. Revised Fig. 7.15 — Tiled 3D convolution with cached halo cells  
+In this approach, the input and output tiles have the same dimensions. Halo cells are not explicitly loaded into shared memory. 
+Instead, they are accessed through global memory, potentially benefiting from L2 cache reuse between neighboring blocks. The 
+filter definitions and constant memory declaration from the previous kernel are reused.
+```cpp
+#define TILE_DIM 8
+
+__global__ void convolution_tiled_3D_kernel(float *N, float *P, int width, int height, int depth)
+{
+  int col = blockIdx.x * TILE_DIM + threadIdx.x;
+  int row = blockIdx.y * TILE_DIM + threadIdx.y;
+  int layer = blockIdx.z * TILE_DIM + threadIdx.z;
+  __shared__ float N_s[TILE_DIM][TILE_DIM][TILE_DIM];
+  if (col < width && row < height && layer < depth) {
+    N_s[threadIdx.z][threadIdx.y][threadIdx.x] = N[(layer * height + row) * width + col];
+  } else {
+    N_s[threadIdx.z][threadIdx.y][threadIdx.x] = 0.0f;
+  }
+  __syncthreads();
+  if (col < width && row < height && layer < depth) {
+    float sum = 0.0f;
+    for (int fLayer = 0; fLayer < FILTER_DIM; fLayer++) {
+      for (int fRow = 0; fRow < FILTER_DIM; fRow++) {
+        for (int fCol = 0; fCol < FILTER_DIM; fCol++) {
+          int tileCol = (int)threadIdx.x - FILTER_RADIUS + fCol;
+          int tileRow = (int)threadIdx.y - FILTER_RADIUS + fRow;
+          int tileLayer = (int)threadIdx.z - FILTER_RADIUS + fLayer;
+          if (tileCol >= 0 && tileCol < TILE_DIM && tileRow >= 0 && tileRow < TILE_DIM && tileLayer >= 0 && tileLayer < TILE_DIM) {
+            sum += F[fLayer][fRow][fCol] * N_s[tileLayer][tileRow][tileCol];
+          } else {
+            int inCol = col - FILTER_RADIUS + fCol;
+            int inRow = row - FILTER_RADIUS + fRow;
+            int inLayer = layer - FILTER_RADIUS + fLayer;
+            if (inCol >= 0 && inCol < width && inRow >= 0 && inRow < height && inLayer >= 0 && inLayer < depth) {
+              sum += F[fLayer][fRow][fCol] * N[(inLayer * height + inRow) * width + inCol];
+            }
+          }
+        }
+      }
+    }
+    P[(layer * height + row) * width + col] = sum;
+  }
+}
+
+dim3 dimBlock(TILE_DIM, TILE_DIM, TILE_DIM);
+dim3 dimGrid((width  + TILE_DIM - 1) / TILE_DIM, (height + TILE_DIM - 1) / TILE_DIM, (depth  + TILE_DIM - 1) / TILE_DIM);
+
+convolution_tiled_3D_kernel<<<dimGrid, dimBlock>>>(N_d, P_d, width, height, depth);
+```
+
+Ex7-11. Revise the tiled 2D kernel in Fig. 7.12 to use as many threads per block as the output tile size, and have each thread 
+load multiple elements when loading the input tile to shared memory.  
+
+Launch an `OUT_TILE_DIM × OUT_TILE_DIM` block so each thread owns one output element. Keep the larger input tile in shared memory, 
+including its halo. To load it, thread tid starts at input-tile index tid and advances by the number of threads in the block. 
+This covers every input-tile element exactly once while preserving Fig. 7.12’s zero padding and constant-memory filter.
+```cpp
+constexpr int FILTER_RADIUS = 2;
+constexpr int FILTER_WIDTH = 2 * FILTER_RADIUS + 1;
+constexpr int TILE_DIM = 32;
+constexpr int OUT_TILE_DIM = TILE_DIM - 2 * FILTER_RADIUS;
+
+__constant__ float F[FILTER_WIDTH][FILTER_WIDTH];
+
+dim3 block(OUT_FILE_DIM, OUT_TILE_DIM);
+dim3 grid((width + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM);
+convolution_tiled_2d<<<grid, block>>>(d_N, d_P, width, height);
+
+__global__ void convolution_tiled_2D(const float* N, float* P, int width, int height)
+{
+  __shared__ float tile[TILE_DIM][TILE_DIM];
+  int tx = threadIdx.x;
+  int ty = threadIdx.y;
+  int x0 = blockIdx.x * OUT_TILE_DIM;
+  int y0 = blockIdx.x * OUT_TILE_DIM;
+  int tid = ty * OUT_TILE_DIM + tx;
+  for (int i = tid;  i < TILE_DIM * TILE_DIM; i += OUT_TILE_DIM * OUT_TILE_DIM) {
+    int sy = i / TILE_DIM;
+    int sx = i % TILE_DIM;
+    int y = y0 - FILTER_RADIUS + sy;
+    int x = x0 - FILTER_RADIUS + sx;
+    tile[sy][sx] = (y >= 0 && y < height && x >= 0 && x < width) ? N[y * width + x] : 0.0f;
+  }
+  __syncthreads();
+  int x = x0 + tx;
+  int y = y0 + ty;
+  if (x >= width || y >= height) {
+    return;
+  }
+  float sum = 0.0f;
+  for (int fy = 0; fy < FILTER_WIDTH; ++fy) {
+    for (int fx = 0; fx < FILTER_WIDTH; ++fx) {
+      sum += F[fy][fx] * tile[ty + fy][tx + fx];
+    }
+  }
+  P[y * width + x] = sum;
+}
+```

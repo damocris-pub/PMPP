@@ -144125,10 +144125,12 @@ spotlight
   → pp. spotlit / spotlighted 
 spouse 
   n. 配偶 a husband or wife 
-    ex. 
+    ex. The reality is that a failing marriage is not just the fault of one spouse, but two. 
+    ex. It looks like it is simply a reaction to the presence of the spouse. 
 spousal 
   adj. 婚姻的，配偶的 of or relating to marriage or to a husband or wife 
-    ex. 
+    ex. Hence, you can start collecting your spousal benefit later with less or no reduction. 
+    ex. The majority of the women that the project helps are coming to the UK on spousal visas. 
 spout 
   n. 容器的嘴 a pipe or tube on a container, that you can pour liquid out through 
     ex. 
@@ -144445,11 +144447,13 @@ earn / win one's spurs
 spurious 
   adj. 虚假的，伪造的 false, although seeming to be genuine 
     ex. He had managed to create the entirely spurious impression that the company was thriving. 
-  adj. 建立错误的观念之上的 base on false ideas or ways  of thinking 
-    ex. 
+    ex. He was arrested in 1979 on spurious corruption charges. 
+  adj. 建立错误的观念之上的 base on false ideas or ways of thinking 
+    ex. Less furious than spurious, this wil not be counted one of his best books. 
 spurn 
   n. 傲慢地拒绝 report or refuse sb/sth, especially in a proud way 
-    ex. Eve spurned Mark's invitation. 
+    ex. Eve spurned Mark's invitation.
+    ex. Cities that choose to have elected mayors may spurn the idea of regional government. 
 spurt 
   v. 喷出，冒出 (of liquid or flames) burst or pour out suddenly, produce sudden, powerful streams of liquid of flames 
     ex. Blood was spurting from her nose. 
@@ -144459,7 +144463,7 @@ spurt
   v. 加速前进，冲刺 increase your speed for a short time to get somewhere faster 
     ex. She spurted past me to get to the line first. 
   n. 涌出的液体，喷出的火舌 an amount of liquid or flames that comes out of somewhere with great force 
-    ex. 
+    ex. A spurt of diesel came from one valve and none from the other. 
   n. 短时激增，迸发 a sudden increase in speed, effort, activity or emotion for a short period of time 
     ex. You'd better put on a spurt if you want to finish that work today. 
     ex. Babies get very hungry during growth spurts. 
@@ -144468,7 +144472,8 @@ in spurts
     ex. The water came out of the tap in spurts. 
 sputter 
   v. (引擎，灯或火)发噼啪声 (of an engine, a lamp or a fire) make a series of short explosive sounds 
-    ex. 
+    ex. The truck sputtered and stopped. 
+    ex. Continue to ignore it and the economy will continue to sputter for at least two more years. 
   v. 气急败坏地说，急促而语气轮次地说 speak quicky and with difficulty, making soft spitting sounds, because you are angry or shocked 
     ex. 'W-What?' sputtered Anna. 
 spy 
@@ -144484,10 +144489,10 @@ spy on sb/sth
     ex. Have you been spying on me? 
 spy out sth 
   查明，了解清楚 get information about sth 
-    ex. 
+    ex. I've been sent to spy out what goes on behind closed doors at this factory. 
 spy out the land 
   摸清情况，窥察虚实 collect information before deciding what to do 
-    ex. 
+    ex. Given the turbulent nature of this matter, I think it would be prudent for us to spy out the land before we agree to invest in your company. 
 
 squabble 
   v. 为琐事争吵，发生口角 argue noisily about sth that is not very important 
@@ -146492,11 +146497,12 @@ stellar
     ex. 
 stem 
   n. 花草的茎，花梗，叶柄 the main long thin part of a plant above the ground from which the leaves or flowers grow, a smaller part that grows from this and supports flowers or leaves 
-    ex. 
+    ex. He stooped down, cut the stem for her with his knife and handed her the flower. 
+    ex. The plant's stem is marked with thin green longitutinal stripes. 
   n. 高脚杯的脚 the long thin part of a wine glass between the bowl and the base 
-    ex. 
+    ex. She sat twirling the stem of the glass in her fingers. 
   n. 烟斗柄 the thin tube of a tobacco pipe 
-    ex. 
+    ex. He pointed at me with the stem of his pipe. 
   n. 词干 the main part of a word that stays the same when endings are added to it 
     ex. 'Writ' is the stem of the forms 'writes', 'writing' and 'written'. 
   v. 阻止，封堵，遏止 stop sth that is flowing from spreading or increasing 
@@ -146505,21 +146511,23 @@ stem
     ex. The government had failed to stem the tide of factory closures. 
 stem from sth 
   是...的结果，起源于，根源是 be the result of sth 
-    ex. 
+    ex. All my problems stem from drink. 
 from stem to stern 
-  从船头到船尾 all the way from the front of a ship to the back 
-    ex. 
+  从船头到船尾，完全地 all the way from the front of a ship to the back, completely or entirely 
+    ex. When I had the flu, I honestly ached from stem to stern and couldn't get out of bed for days. 
 stem cell 
   干细胞 a basic type of cell which can divide and develop into cells with particular functions 
-    ex. 
+    ex. These disease-specific stem cell lines will also be invaluable in testing out new therapies. 
 stench 
   n. 臭气，恶臭 a strong, very unpleasant smell 
     ex. The stench of treachery hung in the air. 
+    ex. And then there is the stench of local labour politics in Newward to consider. 
 stencil 
   n. (印文字或图案用的)模板，用模板印的文字或图案 a thin piece of metal, plastic or card with a design cut out of it, that you put onto a surface and paint over so that the design is left on the surface, the pattern or design that is produced in this way 
-    ex. 
+    ex. The second stage was to transfer the gold from the stencil to a screen by pressing the template into it. 
+    ex. We push through a stencil and we get a negative of the image. 
   v. 用模板印文字或图案 make letters or a design on sth using a stencil 
-    ex. 
+    ex. He then stenciled the ceiling with a moon and stars motif. 
 step 
   n. 迈步，脚步声 the act of lifting your foot and putting it down in order to walk or move somewhere, the sound this makes 
     ex. He took a step towards the door. 
