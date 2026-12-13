@@ -1436,3 +1436,133 @@ dim3 dimBlock(OUT_TILE_DIM, OUT_TILE_DIM, OUT_TILE_DIM);
 dim3 dimGrid((width + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (height + OUT_TILE_DIM - 1) / OUT_TILE_DIM, (depth + OUT_TILE_DIM - 1) / OUT_TILE_DIM);
 convolution_tiled_3D_kernel<<<dimGrid, dimBlock>>>(d_N, d_P, width, height, depth);
 ```
+
+
+Chapter 8  
+```cpp
+__global__ void stencil_kernel(float* in, float* out, int n)
+{
+  int i = blockIdx.z * blockDim.z + threadIdx.z;
+  int j = blockIdx.y * blockDim.y + threadIdx.y;
+  int k = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i >= 1 && i < n-1 && j >= 1 && j < n-1 && k >= 1 && k < n-1) {
+    out[i*n*n+j*n+k] = c0 * in[i*n*n + j*n + k] + c1 * in[i*n*n + j*n + k-1] + c2 * in[i*n*n + j*n + k+1] + 
+      c3 * in[i*n*n + (j-1)*n + k] + c4 * in[i*n*n + (j+1)*n + k] + c5 * in[(i-1)*n*n + j*n + k] + c6 * [(i+1)*n*n + j*n + k];
+  }
+}
+
+#define TILE_DIM 8
+#define OUT_TILE_DIM (TILE_DIM - 2)
+
+__global__ void stencil_kernel(float* in, float* out, int n)
+{
+  int i = blockIdx.z * OUT_TILE_DIM + threadIdx.z - 1;
+  int j = blockIdx.y * OUT_TILE_DIM + threadIdx.y - 1;
+  int k = blockIdx.x * OUT_TILE_DIM + threadIdx.x - 1;
+  __shared__ float in_s[TILE_DIM][TILE_DIM][TILE_DIM];
+  if (i >= 0 && i < n && j >= 0 && j < n && k >= 0 && k < n) {
+    in_s[threadIdx.z][threadIdx.y][threadIdx.x] = in[i*n*n + j*n + k];
+  }
+  __syncthreads();
+  if (i >= 1 && i < n-1 && j >= 1 && j < n-1 && k >= 1 && k < n-1) {
+    if (threadIdx.z >= 1 && threadIdx.z < TILE_DIM - 1 && threadIdx.y >= 1 && threadIdx.y < TILE_DIM - 1 && 
+      threadIdx.x >= 1 && threadIdx.x < TILE_DIM) {
+      out[i*n*n + j*n + k] = c0 * in_s[threadIdx.z][threadIdx.y][threadIdx.x] + c1 * in_s[threadIdx.z][threadIdx.y][threadIdx.x - 1] + 
+        c2 * in_s[threadIdx.z][threadIdx.y][threadIdx.x + 1] + c3 * in_s[threadIdx.z][threadIdx.y - 1][threadIdx.x] + 
+        c4 * in_s[threadIdx.z][threadIdx.y + 1][threadIdx.x] + c5 * in_s[threadIdx.z - 1][threadIdx.y][threadIdx.x] + 
+        c6 * in_s[threadIdx.z + 1][threadIdx.y][threadIdx.x];
+    }
+  }
+}
+
+#define TILE_DIM 32
+#define OUT_TILE_DIM (TILE_DIM - 2)
+
+__global__ void stencil_kernel(float* in, float* out, int n)
+{
+  int start = blockIdx.z * OUT_TILE_DIM;
+  int j = blockIdx.y * OUT_TILE_DIM + threadIdx.y - 1;
+  int k = blockIdx.x * OUT_TILE_DIM + threadIdx.x - 1;
+  __shared__ float inPrev_s[TILE_DIM][TILE_DIM];
+  __shared__ float inCurr_s[TILE_DIM][TILE_DIM];
+  __shared__ float inNext_s[TILE_DIM][TILE_DIM];
+  if (start >= 1 && start <= n && j >= 0 && j < n && k >= 0 && k < n) {
+    inPrev_s[threadIdx.y][threadIdx.x] = in[(start - 1)*n*n + j*n + k];
+  }
+  if (start >= 0 && start < n && j >= 0 && j < n && k >= 0 && k < n) {
+    inCurr_s[threadIdx.y][threadIdx.x] = in[start*n*n + j*n + k];
+  }
+  for (int i = start; i < start + OUT_TILE_DIM; ++i) {
+    if (i >= -1 && i < n-1 && j >= 0 && j < n && k >= 0 && k < n) {
+      inNext_s[threadIdx.y][threadIdx.x] = in[(i+1)*n*n + j*n + k];
+    }
+    __syncthreads();
+    if (i >= 1 && i < n-1 && j >= 1 && j < n-1  && k >= 1 && k < n-1) {
+      if (threadIdx.y >= 1 && threadIdx.y < TILE_DIM - 1 && threadIdx.x >= 1 && threadIdx.x < TILE_DIM - 1) {
+        out[i*n*n + j*n + k] = c0 * inCurr_s[threadIdx.y][threadIdx.x] + c1 * inCurr_s[threadIdx.y][threadIdx.x - 1] + 
+          c2 * inCurr_s[threadIdx.y][threadIdx.x + 1] + c3 * inCurr_s[threadIdx.y - 1][threadIdx.x] + 
+          c4 * inCurr_s[threadIdx.y + 1][threadIdx.x] + c5 * inPrev_s[threadIdx.y][threadIdx.x] + c6 * inNext_s[threadIdx.y][threadIdx.x];
+      }
+    }
+    __syncthreads();
+    inPrev_s[threadIdx.y][threadIdx.x] = inCurr_s[threadIdx.y][threadIdx.x];
+    inCurr_s[threadIdx.y][threadIdx.x] = InNext_s[threadIdx.y][threadIdx.x];
+  }
+}
+
+__global__ void stencil_kernel(float* in, float* out, int n)
+{
+  int start = blockIdx.z * OUT_TILE_DIM;
+  int j = blockIdx.y * OUT_TILE_DIM + threadIdx.y - 1;
+  int k = blockIdx.x * OUT_TILE_DIM + threadIdx.x - 1;
+  float inPrev, inCurr, inNext;
+  __shared__ float inCurr_s[TILE_DIM][TILE_DIM];
+  if (start >= 1 && start <= n && j >= 0 && j < n && k >= 0 && k < n) {
+    inPrev = in[(start - 1)*n*n + j*n + k];
+  }
+  if (start >= 0 && start < n && j >= 0 && j < n && k >= 0 && k < n) {
+    inCurr = in[start*n*n + j*n + k];
+    inCurr_s[threadIdx.y][threadIdx.x] = inCurr;
+  }
+  for (int i = start; i < start + OUT_TILE_DIM; ++i) {
+    if (i >= -1 && i < n-1 && j >= 0 && j < n && k >= 0 && k < n) {
+      inNext = in[(i+1)*n*n + j*n + k];
+    }
+    __syncthreads();
+    if (i >= 1 && i < n-1 && j >= 1 && j < n-1  && k >= 1 && k < n-1) {
+      if (threadIdx.y >= 1 && threadIdx.y < TILE_DIM - 1 && threadIdx.x >= 1 && threadIdx.x < TILE_DIM - 1) {
+        out[i*n*n + j*n + k] = c0 * inCurr + c1 * inCurr_s[threadIdx.y][threadIdx.x - 1] + 
+          c2 * inCurr_s[threadIdx.y][threadIdx.x + 1] + c3 * inCurr_s[threadIdx.y - 1][threadIdx.x] + 
+          c4 * inCurr_s[threadIdx.y + 1][threadIdx.x] + c5 * inPrev + c6 * inNext;
+      }
+    }
+    __syncthreads();
+    inPrev = inCurr;
+    inCurr = inNext;
+    inCurr_s[threadIdx.y][threadIdx.x] = inNext;
+  }
+}
+```
+
+Ex8-1. Consider a 3D stencil computation on a grid of size 120×120×120 including boundary cells.  
+a. What is the number of output grid points computed during each stencil sweep?  ((120-2)^3 = 1643032)  
+b. For the basic kernel in Fig. 8.6, what is the number of thread blocks needed assuming a block size of 8×8×8? 
+((120/8)^3 = 3375)  
+c. For the kernel with shared memory tiling in Fig. 8.8, what is the number of thread blocks needed assuming a block size 
+of 8×8×8? ((⌈(120-2)/(8-2)⌉)^3 = 8000)  
+d. For the kernel with shared memory tiling and thread coarsening in Fig. 8.10, what is the number of thread blocks needed 
+assuming a block size of 32×32? ((⌈(120-2)/(32-2)⌉)^3 = 64)  
+
+Ex8-2. Consider an implementation of 7-point (3D) stencil with shared memory tiling and thread coarsening applied. The 
+implementation is similar to those in Fig. 8.10 and Fig. 8.12, except that the tiles are not perfect cubes. Instead, a thread 
+block size of 32×32 is used as well as a coarsening factor of 16 (i.e., each thread block processes 16 consecutive output 
+planes in the z-dimension).  
+a. What is the size of the input tile (in number of elements) that the thread block loads throughout its lifetime? 
+(32 * 32 * (16 + 2) = 18432)  
+b. What is the size of the output tile (in number of elements) that the thread block processes throughout its lifetime? 
+((32 - 2) * (32 - 2) * 16 = 14400)  
+c. What is the arithmetic intensity (in FLOP/B) of the kernel?  ((7 + 6) * 30 * 30 * 16 / (18432 * 4) = 2.539 FLOP/B)  
+d. How much shared memory (in B) is needed by each thread block if register tiling is not used, as in Fig. 8.10? 
+(3 * 32 * 32 * 4 = 12288 B)  
+e. How much shared memory (in B) is needed by each thread block if register tiling is used, as in Fig. 8.12? 
+(32 * 32 * 4 = 4096 B)  
