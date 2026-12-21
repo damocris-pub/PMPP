@@ -1561,8 +1561,200 @@ a. What is the size of the input tile (in number of elements) that the thread bl
 (32 * 32 * (16 + 2) = 18432)  
 b. What is the size of the output tile (in number of elements) that the thread block processes throughout its lifetime? 
 ((32 - 2) * (32 - 2) * 16 = 14400)  
-c. What is the arithmetic intensity (in FLOP/B) of the kernel?  ((7 + 6) * 30 * 30 * 16 / (18432 * 4) = 2.539 FLOP/B)  
+c. What is the arithmetic intensity (in FLOP/B) of the kernel?  ((7 + 6) * 30 * 30 * 16 / ((18432 + 14400) * 4) = 1.425 FLOP/B)  
 d. How much shared memory (in B) is needed by each thread block if register tiling is not used, as in Fig. 8.10? 
 (3 * 32 * 32 * 4 = 12288 B)  
 e. How much shared memory (in B) is needed by each thread block if register tiling is used, as in Fig. 8.12? 
 (32 * 32 * 4 = 4096 B)  
+
+
+Chapter 9  
+```cpp
+#define NUM_BINS 64
+#define COARSE_FACTOR 4
+
+void histogram_sequential(uint8_t* image, uint32_t* bins, int width, int height)
+{
+  for (int i = 0; i < width * height; ++i) {
+    uint8_t b = image[i] * NUM_BINS / 256;
+    ++bins[b];
+  }
+}
+
+__global__ void histogram_kernel(uint8_t* image, uint32_t* bins, int width, int height)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < width * height) {
+    uint8_t b = image[i] * NUM_BINS / 256;
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> bins_ref(bins[b]);
+    bins_ref.fetch_add(1, cuda::memory_order_relaxed);
+  }
+}
+
+__global__ void histogram_kernel(uint8_t* image, uint32_t* bins, uint32_t* bins_pool, int width, int height)
+{
+  uint32_t* bins_priv = &bins_pool[blockIdx.x * NUM_BINS];
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < width * height) {
+    uint8_t b = image[i] * NUM_BINS / 256;
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_block> bins_priv_ref(bins_priv[b]);
+    bins_priv_ref.fetch_add(1, cuda::memory_order_relaxed);
+  }
+  __syncthreads();
+  for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
+    if (bins_priv[b] > 0) {
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_device> bins_ref(bins[b]);
+      bins_ref.fetch_add(bins_priv[b], cuda::memory_order_relaxed);
+    }
+  }
+}
+
+__global__ void histogram_kernel(uint8_t* image, uint32_t bins, int width, int height)
+{
+  __shared__ uint32_t bins_s[NUM_BINS];
+  for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
+    bins_s[b] = 0;
+  }
+  __syncthreads();
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < width * height) {
+    uint8_t b = image[i] * NUM_BINS / 256;
+    cuda::atomic_reference<uint32_t, cuda::thread_scope_block> bins_s_ref(bins_s[b]);
+    bins_s_ref.fetch_add(1, cuda::memory_order_relaxed);
+  }
+  __syncthreads();
+  for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
+    if (bins_s[b] > 0) {
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_device> bins_ref(bins[b]);
+      bins_ref.fetch_add(bins_s[b], cuda::memory_order_relaxed);
+    }
+  }
+}
+
+__global__ void histogram_kernel(uint8_t* image, uint32_t *bins, int width, int height)
+{
+  __shared__ uint32_t bins_s[NUM_BINS];
+  for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
+    bins_s[b] = 0;
+  }
+  __syncthreads();
+  int segment = COARSE_FACTOR * blockIdx.x * blockDim.x;
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    int i = segment + theradIdx.x * COARSE_FACTOR + c;
+    if (i < width * height) {
+      uint8_t b = image[i] * NUM_BINS / 256;
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_block> bins_s_ref(bins_s[b]);
+      bins_s_ref.fetch_addd(1, cuda::memory_order_relaxed);
+    }
+  }
+  __syncthreads();
+  for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
+    if (bins_s[b] > 0) {
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_device> bins_ref(bins[b]);
+      bins_ref.fetch_add(bins_s[b], cuda::memory_order_relaxed);
+    }
+  }
+}
+
+__global__ void histogram_kernel(uint8_t* image, uint32_t* bins, int width, int height)
+{
+  __shared__ uint32_t bins_s[NUM_BINS];
+  for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
+    bins_b[b] = 0;
+  }
+  __syncthreads();
+  int segment = COARSE_FACTOR * blockIdx.x * blockDim.x;
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    int i = segment + c * blockDim.x + threadIdx.x;
+    if (i < width * height) {
+      uint8_t b = image[i] * NUM_BINS / 256;
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_block> bins_s_ref(bins_s[b]);
+      bins_s_ref.fetch_add(1, cuda::memory_order_relaxed);
+    }
+  }
+  __syncthreads();
+  for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
+    if (bins_s[b] > 0) {
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_device> bins_ref(bins[b]);
+      bins_ref.fetch_add(bins_s[b], cuda::memory_order_relaxed);
+    }
+  }
+}
+
+__global__ void histogram_kernel(uint8_t* image, uint32_t* bins, int width, int height)
+{
+  __shared__ uint32_t bins_s[NUM_BINS];
+  for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
+    bins_s[b] = 0;
+  }
+  __syncthreads();
+  int segment = COARSE_FACTOR * blockIdx.x * blockDim.x;
+  if (segment + threadIdx.x < width * height) {
+    int b = image[segment + threadIdx.x] * NUM_BINS / 256;
+    int bin_r = 1;
+    for (int c = 1; c < COARSE_FACTOR; ++c) {
+      int i = segment + threadIdx.x + c * blockDim.x;
+      if (i < width * height) {
+        uint8_t bn = image[i] * NUM_BINS / 256;
+        if (bn == b) {
+          ++bin_r;
+        } else {
+          cuda::atomic_ref<uint32_t, cuda::thread_scope_block> bins_s_ref(bins_s[b]);
+          bins_s_ref.fetch_add(bin_r, cuda::memory_order_relaxed);
+          b = bn;
+          bin_r = 1;
+        }
+      }
+    }
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_block> bins_s_ref(bins_s[b]);
+    bins_s_ref.fetch_add(bin_r, cuda::memory_order_relaxed);
+  }
+  __syncthreads();
+  for (int b = threadIdx.x; b < NUM_BINS; b += blockDim.x) {
+    if (bins_s[b] > 0) {
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_device> bins_ref(bins[b]);
+      bins_ref.fetch_add(bins_s[b], cuda::memory_order_relaxed);
+    }
+  }
+}
+```
+
+Ex8-1. Assume that each atomic operation in a DRAM system has a total latency of 100 ns. What is the maximal throughput we 
+can get for atomic operations on the same global memory variable?  
+
+Atomic operations on the same global memory variable must be serialized to ensure atomicity. Since latency per atomic 
+operation is 100 nanoseconds, then the maximum throughput is $\frac{1}{10^-7}$ = 10M operations/second.  
+
+Ex8-2. For a processor that supports atomic operations in L2 cache, assume that each atomic operation takes 4 ns to complete 
+in L2 cache and 100 ns to complete in DRAM. Assume that 90% of the atomic operations hit in L2 cache. What is the approximate 
+throughput for atomic operations on the same global memory variable?  
+
+Since all atomic operations access the same global memory variable, they must be serialized. The average latency is 
+$(0.9 \times 4) + (0.1 \times 100) = 13.6$ nanoseconds, then the maximum throughput is $\frac{1}{13.6 \times 10^(-9)}$
+= 73.53M operations/second.  
+
+Ex8-3. In Question 1, assume that a kernel performs 5 floating-point operations per atomic operation. What is the maximal 
+floating-point throughput of the kernel execution as limited by the throughput of the atomic operations?  
+
+The maximum floating-point throughput is $5 \times 10^7$ = 50 MFLOPS.  
+
+Ex8-4. In Question 1, assume that we privatize the global memory variable into shared memory variables in the kernel and 
+the shared memory access latency is 1 ns. All original global memory atomic operations are converted into shared memory
+atomic operation. For simplicity, assume that the additional global memory atomic operations for accumulating privatized 
+variables into the global variable add 10% to the total execution time. Assume that a kernel performs 5 floating-point 
+operations per atomic operation. What is the maximal floating-point throughput of the kernel execution as limited by the 
+throughput of the atomic operations?  
+
+The maximum atomic operation throughput is $\frac{1}{10^{-9}} = 10^9$ atomic operations/s. Since each atomic operation 
+corresponds to 5 floating-point operations, then the throughput is $5 \times 10^9$ = 5 GFLOPS. Account for the 10% execution 
+time overhead, the effective throughput becomes \frac{5}{1+0.10}$ = 4.545 GFLOPS.  
+
+Ex8-5. Consider a histogram kernel that processes an input with 524,288 elements to produce a histogram with 128 bins. 
+The kernel is configured with 1024 threads per block.  
+a. What is the total number of atomic operations performed on global memory by the kernel in Fig. 9.6 where no 
+privatization, shared memory, and thread coarsening are used? (524288)  
+b. What is the maximum number of atomic operations that may be performed on global memory by the kernel in Fig. 9.10 
+where privatization and shared memory are used, but not thread coarsening? (⌈524288 / 1024⌉ * 128 = 65536)  
+c. What is the maximum number of atomic operations that may be performed on global memory by the kernel in Fig. 9.14 
+where privatization, shared memory, and thread coarsening are used with a coarsening factor of 4?  (⌈524288 / 1024 
+/ 4⌉ * 128 = 16384)  
