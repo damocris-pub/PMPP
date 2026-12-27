@@ -1719,13 +1719,13 @@ __global__ void histogram_kernel(uint8_t* image, uint32_t* bins, int width, int 
 }
 ```
 
-Ex8-1. Assume that each atomic operation in a DRAM system has a total latency of 100 ns. What is the maximal throughput we 
+Ex9-1. Assume that each atomic operation in a DRAM system has a total latency of 100 ns. What is the maximal throughput we 
 can get for atomic operations on the same global memory variable?  
 
 Atomic operations on the same global memory variable must be serialized to ensure atomicity. Since latency per atomic 
 operation is 100 nanoseconds, then the maximum throughput is $\frac{1}{10^-7}$ = 10M operations/second.  
 
-Ex8-2. For a processor that supports atomic operations in L2 cache, assume that each atomic operation takes 4 ns to complete 
+Ex9-2. For a processor that supports atomic operations in L2 cache, assume that each atomic operation takes 4 ns to complete 
 in L2 cache and 100 ns to complete in DRAM. Assume that 90% of the atomic operations hit in L2 cache. What is the approximate 
 throughput for atomic operations on the same global memory variable?  
 
@@ -1733,12 +1733,12 @@ Since all atomic operations access the same global memory variable, they must be
 $(0.9 \times 4) + (0.1 \times 100) = 13.6$ nanoseconds, then the maximum throughput is $\frac{1}{13.6 \times 10^(-9)}$
 = 73.53M operations/second.  
 
-Ex8-3. In Question 1, assume that a kernel performs 5 floating-point operations per atomic operation. What is the maximal 
+Ex9-3. In Question 1, assume that a kernel performs 5 floating-point operations per atomic operation. What is the maximal 
 floating-point throughput of the kernel execution as limited by the throughput of the atomic operations?  
 
 The maximum floating-point throughput is $5 \times 10^7$ = 50 MFLOPS.  
 
-Ex8-4. In Question 1, assume that we privatize the global memory variable into shared memory variables in the kernel and 
+Ex9-4. In Question 1, assume that we privatize the global memory variable into shared memory variables in the kernel and 
 the shared memory access latency is 1 ns. All original global memory atomic operations are converted into shared memory
 atomic operation. For simplicity, assume that the additional global memory atomic operations for accumulating privatized 
 variables into the global variable add 10% to the total execution time. Assume that a kernel performs 5 floating-point 
@@ -1749,7 +1749,7 @@ The maximum atomic operation throughput is $\frac{1}{10^{-9}} = 10^9$ atomic ope
 corresponds to 5 floating-point operations, then the throughput is $5 \times 10^9$ = 5 GFLOPS. Account for the 10% execution 
 time overhead, the effective throughput becomes \frac{5}{1+0.10}$ = 4.545 GFLOPS.  
 
-Ex8-5. Consider a histogram kernel that processes an input with 524,288 elements to produce a histogram with 128 bins. 
+Ex9-5. Consider a histogram kernel that processes an input with 524,288 elements to produce a histogram with 128 bins. 
 The kernel is configured with 1024 threads per block.  
 a. What is the total number of atomic operations performed on global memory by the kernel in Fig. 9.6 where no 
 privatization, shared memory, and thread coarsening are used? (524288)  
@@ -1758,3 +1758,609 @@ where privatization and shared memory are used, but not thread coarsening? (⌈5
 c. What is the maximum number of atomic operations that may be performed on global memory by the kernel in Fig. 9.14 
 where privatization, shared memory, and thread coarsening are used with a coarsening factor of 4?  (⌈524288 / 1024 
 / 4⌉ * 128 = 16384)  
+
+
+Chapter 10  
+```cpp
+#define BLOCK_DIM 1024
+#define WARP_SIZE 32
+#define COARSE_FACTOR 4
+
+void sumReduction(float* input, float* output, int n)
+{
+  float sum = 0.0f;
+  for (int i = 0; i < n; ++i) {
+    sum += input[i];
+  }
+  output[i] = sum;
+}
+
+__global__ void simpleSumReductionKernel(float* input, float* output)
+{
+  int i = 2 * threadIdx.x;
+  for (int stride = 1; stride <= blockDim.x; stride *= 2) {
+    if (threadIdx.x % stride == 0) {
+      input[i] += input[i + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    *output = input[0];
+  }
+}
+
+__global__ void convergentSumReductionKernel(float* input, float* output)
+{
+  int i = threadIdx.x;
+  for (int stride = blockDim.x; stride >= 1; stride /= 2) {
+    if (threadIdx.x < stride) {
+      input[i] += input[i + stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == 0) {
+    *output = input[0];
+  }
+}
+
+__global__ void sharedMemorySumReductionKernel(float *input, float* output)
+{
+  __shared__ float input_s[BLOCK_DIM];
+  int t = threadIdx.x;
+  intput_s[t] = input[t] + input[t + BLOCK_DIM];
+  for (int stride = blockDim.x / 2; stride >= 1; stride /= 2) {
+    __syncthreads();
+    if (threadIdx.x < stride) {
+      input_s[t] += input_s[t + stride];
+    }
+  }
+  if (threadIdx.x == 0) {
+    *output = input_s[0];
+  }
+}
+
+__device__ unsigned int warpIdx() { return threadIdx.x / WARP_SIZE; }
+__device__ unsigned int laneIdx() { return threadIdx.x % WARP_SIZE; }
+
+__device__ float warp_reduce(float val)
+{
+  float partialSum = val;
+#pragma unroll
+  for (int stride = WARP_SIZE / 2; stride >= 1; stride /= 2) {
+    partialSum += __shfl_down_sync(0xfffffffff, partialSum, stride);
+  }
+  return partialSum;
+}
+
+__global__ void warpLevelSumReductionKernel(float* input, float* output)
+{
+  __shared__ float input_s[BLOCK_DIM];
+  int t = threadIdx.x;
+  input_s[t] = input[t + BLOCK_DIM];
+  for (int stride = blockDim.x / 2; stride >= WARP_SIZE; stride /= 2) {
+    __syncthreads();
+    if (threadIdx.x < stride) {
+      input_s[t] += input_s[t + stride];
+    }
+  }
+  __syncthreads();
+  if (warpIdx() == 0) {
+    float partialSum = input_s[t];
+    partialSum = warp_reduce(partialSum);
+    if (threadIdx.x == 0) {
+      *output = partialSum;
+    }
+  }
+}
+
+__global__ void twoStageWarpLevelSumReductionKernel(float* input, float* output)
+{
+  int t = threadIdx.x;
+  float partialSum = input[t] + input[t + BLOCK_DIM];
+  partialSum = warp_reduce(partialSum);
+  __shared__ float partialSum_s[BLOCK_DIM / WARP_SIZE];
+  if (laneIdx() == 0) {
+    partialSum_s[waprIdx()] = partialSum;
+  }
+  __syncthreads();
+  if (warpIdx() == 0) {
+    float partialSum = partialSum_s[t];
+    partialSum = warp_reduce(partialSum);
+    if (threadIdx.x == 0) {
+      *output = partialSum;
+    }
+  }
+}
+
+__global__ void reduce_kernel(float* input, float* output, int n)
+{
+  int segment = 2 * blockDim.x * blockIdx.x;
+  int i = segment + threadIdx.x;
+  float partialSum = input[i] + input[i + BLOCK_DIM];
+  partialSum = warp_reduce(partialSum);
+  __shared__ float partialSums_s[BLOCK_DIM / WARP_SIZE];
+  if (threadIdx.x % WARP_SIZE == 0) {
+    partialSums_s[threadIdx.x / WARP_SIZE] = partialSum;
+  }
+  __syncthreads();
+  if (threadIdx.x / WARP_SIZE == 0) {
+    float partialSum = partialSums_s[threadIdx.x];
+    partialSum = warp_reduce(partialSum);
+    if (threadIdx.x == 0) {
+      cuda::atomic_ref<float, cuda::thread_scope_device> output_ref(*output);
+      output_ref.fetch_add(partialSum, cuda::memory_order_relaxed);
+    }
+  }
+}
+
+__global__ void coarsenedSumReductionKernel(float* input, float* output)
+{
+  int segment = COARSE_FACTOR * 2 * blockDim.x * blockIdx.x;
+  int i = segment + threadIdx.x;
+  float partialSum = input[i];
+#pragma unroll
+  for (int c = 1; c < COARSE_FACTOR * 2; ++c) {
+    partialSum += input[i + c * BLOCK_DIM];
+  }
+  partialSum = warp_reduce(partialSum);
+  __shared__ float partialSums_s[BLOCK_DIM / WARP_SIZE];
+  if (threadIdx.x % WARP_SIZE == 0) {
+    partialSums_s[threadIdx.x / WARP_SIZE] = partialSum;
+  }
+  __syncthreads();
+  if (threadIdx.x / WARP_SIZE == 0) {
+    float partialSum = partialSums_s[threadIdx.x];
+    partialSum = warp_reduce(partialSum);
+    if (threadIdx.x == 0) {
+      cuda::atomic_ref<float, cuda::thread_scope_device> output_ref(*output);
+      output_ref.fetch_add(partialSum, cuda::memory_order_relaxed);
+    }
+  }
+}
+```
+
+Ex10-1. For the simple reduction kernel in Fig. 10.5, if the number of elements is 1024 and the warp size is 32, how many 
+warps in the block will have divergence during the 5th iteration?  
+
+The simple reduction kernel processes two elements per thread in the first iteration. The number of elements is 1024, and 
+the number of threads is 1024 / 2 = 512. And since the warp size is 32, so the number of warps is 512 / 32 = 16. The simple 
+reduction kernel uses the following condition ```cuda if (threadIdx.x % stride == 0) ```, and the stride doubles after each 
+iteration. So for the 5th iteration, the stride is 16, and there are 32 / 16 = 2 active threads per warp. Only threads whose 
+indices are multiples of 16 perform the addition. For for warp 0, thread 0, 16 are active, for warp 1, thread 332, 48 are 
+active, ... for warp 15, thread 480, 496 are active. Since some threads executes the conditional statement while others skip 
+it, every warp experiences control divergence, so there are 16 warps in the blocks will have divergence.   
+
+Ex10-2. For the improved reduction kernel in Fig. 10.8, if the number of elements is 1024 and the warp size is 32, how many 
+warps will have divergence during the 5th iteration?  
+
+In the improved reduction kernel, the number of active threads is halved at each iteration, and active threads have consecutive 
+thread IDs. Since the number of elements is 1024, so the number of threads is 1024 / 2 = 512. And since the warp size is 32, 
+so the number of warps is 512 / 32 = 16. So for the 5th iteration, the active threads is $512 / 2^4$ = 32 threads. So warp 0's 
+all 32 threads are active, and all other threads are inactive. Warp divergence occurs only when threads within the same warp 
+follow different execution paths. Since every warp is either fully active or fully inactive, so there is 0 warps in the blocks 
+will have divergence. 
+
+Ex10-3. Modify the kernel in Fig. 10.8 to use the access pattern illustrated below (![Project diagram](./exec10-3.png))  
+
+The access pattern in the figure performs a right-sided parallel reduction, whereas the original kernel in Fig. 10.8 performs 
+a left-sided parallel reduction. Instead of accumulating partial sums toward the beginning of the array, we accumulate them 
+toward the end of the array. Assumes a single thread block with `N/2` threads, where `N` is a power of two.
+```cpp
+__global__ void convergentSumReductionKernel(float* input, float* output)
+{
+  int i = threadIdx.x + blockDim.x;
+  for (int stride = blockDim.x; stride >= 1; stride /= 2) {
+    if (threadIdx.x >= blockDim.x - stride) {
+      input[i] += input[i - stride];
+    }
+    __syncthreads();
+  }
+  if (threadIdx.x == blockDim.x - 1) {
+    *output = input[i];
+  }
+}
+```
+
+Ex10-4. Modify the kernel in Fig. 10.20 to perform a max reduction instead of a sum reduction.  
+
+To modify the kernel in Fig. 10.20, replace the summation operations with maximum operations while preserving thread 
+coarsening, shared memory, and synchronization. The output must be initialized to negative infinity, rather than zero, 
+to correctly handle arrays containing only negative numbers. The kernel assumes that BLOCK_DIM is a power of two, 
+`blockDim.x == BLOCK_DIM`, and the input size is a multiple of `2 * COARSE_FACTOR * BLOCK_DIM`.  
+```cpp
+#define BLOCK_DIM 256
+#define COARSE_FACTOR 4
+#define WARP_SIZE 32
+
+__device__ float atomicMaxFloat(float *address, float val)
+{
+  int *addr = (int *)address;
+  int old = atomicCAS(addr, 0, 0);
+  while (true) {
+    int assumed = old;
+    float current = __int_as_float(assumed);
+    int desired = __float_as_int(fmaxf(val, current));
+    if (desired == assumed)
+      return current;
+    old = atomicCAS(addr, assumed, desired);
+    if (old == assumed)
+      return current;
+  }
+}
+
+__device__ float warp_reduce_max(float val)
+{
+#pragma unroll 
+  for (int stride = WARP_SIZE / 2; stride >= 1; stride /= 2) {
+    val = fmaxf(val, __shfl_down_sync(0xffffffff, val, stride));
+  }
+  return val;
+}
+
+__global__ void coarsenedMaxReductionKernel(float* input, float* output, int n)
+{
+  __shared__ float input_s[BLOCK_DIM / WARP_SIZE];
+  int segment = COARSE_FACTOR * 2 * blockDim.x * blockIdx.x;
+  int i = segment + threadIdx.x;
+  float val = -CUDART_INF_F;
+#pragma unroll 
+  for (int c = 0; c < COARSE_FACTOR * 2; ++c) {
+    int index = i + c * blockDim.x;
+    if (index < n) {
+      val = fmaxf(val, input[index]);
+    }
+  }
+  val = warp_reduce_max(val);
+  if (threadIdx.x % WARP_SIZE == 0) {
+    input_s[threadIdx.x / WARP_SIZE] = val;
+  }
+  __syncthreads();
+  if (threadIdx.x / WARP_SIZE == 0) {
+    if (threadIdx.x < blockDim.x / WARP_SIZE) {
+      val = input_s[threadIdx.x];
+    } else {
+      val = -CUDART_INF_F;
+    }
+    val = warp_reduce_max(val);
+    if (threadIdx.x == 0) {
+      atomicMaxFloat(output, val);
+    }
+  }
+}
+
+int elementsPerBlock = COARSE_FACTOR * 2 * BLOCK_DIM;
+int numBlocks = n / elementsPerBlock + (n % elementsPerBlock != 0);
+float initialMax = -INFINITY;
+cudaMemcpy(output, &initialMax, sizeof(float), cudaMemcpyHostToDevice);
+coarsenedMaxReductionKernel<<<numBlocks, BLOCK_DIM>>>(input, output, n);
+```
+
+Ex10-5. Modify the kernel in Fig. 10.20 to work for an arbitrary length input that is not necessarily a multiple of 
+COARSE_FACTOR\*2\*blockDim.x. Add an extra parameter n to the kernel which represents the length of the input.  
+
+The original kernel assumes that the input length is a multiple of `COARSE_FACTOR * 2 * blockDim.x`. To support an arbitrary 
+input length, we need to perform boundary checking before every global memory access. Since the reduction operation is 
+addition, out-of-bounds elements can be treated as zero (the identity element of addition).  
+```cpp
+#define BLOCK_DIM 256
+#define COARSE_FACTOR 4
+#define WARP_SIZE 32
+
+__device__ float warp_reduce_sum(float val)
+{
+#pragma unroll 
+  for (int stride = WARP_SIZE / 2; stride >= 1; stride /= 2) {
+    val += __shfl_down_sync(0xfffffffff, val, stride);
+  }
+  return val;
+}
+
+__global__ void coarsenedSumReductionKernel(float* input, float* output, int n)
+{
+  __shared__ float input_s[BLOCK_DIM / WARP_SIZE];
+  int segment = COARSE_FACTOR * 2 * blockDim.x * blockIdx.x;
+  int i = segment + threadIdx.x;
+  float sum = 0.0f;
+#pragma unroll 
+  for (int c = 0; c < COARSE_FACTOR * 2; ++c) {
+    int index = i + c * blockDim.x;
+    if (index < n) {
+      sum += input[index];
+    }
+  }
+  sum - warp_reduce_sum(sum);
+  if (threadIdx.x % WARP_SIZE == 0) {
+    input_s[threadIdx.x / WARP_SIZE] = sum;
+  }
+  __syncthreads();
+  if (threadIdx.x / WARP_SIZE == 0) {
+    if (threadIdx.x < blockDim.x / WARP_SIZE) {
+      sum = input_s[threadIdx.x];
+    } else {
+      sum = 0.0;
+    }
+    sum = warp_reduce_sum(sum);
+    if (threadIdx.x == 0) {
+      cuda::atomic_ref<float, cuda::thread_scope_device> output_ref(*output);
+      output_ref.fetch_add(sum, cuda::memory_order_relaxed);
+    }
+  }
+}
+
+int elementsPerBlock = COARSE_FACTOR * 2 * BLOCK_DIM;
+int numBlocks = n / elementsPerBlock + (n % elementsPerBlock != 0);
+cudaMemset(output, 0, sizeof(float));
+coarsenedSumReductionKernel<<<numBlocks, BLOCK_DIM>>>(input, output, n);
+```
+
+Ex10-6. Assume parallel reduction is to be applied on the following input array: {6,2,7,4,5,8,3,1}. Show how the contents 
+of the array change after each iteration if:  
+a. The unoptimized kernel in Fig. 10.5 is used.  
+b. The kernel optimized for coalescing and divergence in Fig. 10.8 is used.  
+
+a. In the unoptimized kernel, the stride starts at 1 and doubles after each iteration. Adjacent elements are added first, 
+and the distance between elements increases in subsequent iterations.  
+For iteration 1, stride = 1, A[0]=6+2=8, A[2]=7+4=11, A[4]=5+8=13, A[6]=3+1=4. Array content is {8, 2, 11, 4, 13, 8, 4, 1}  
+For iteration 2, stride = 2, A[0]=8+11=19, A[4]=13+4=17. Array content is {19, 2, 11, 4, 17, 8, 4, 1}  
+For iteration 3, stride = 4, A[0]=19+17=36. Array content is {36, 2, 11, 4, 17, 8, 4, 1}  
+b. In the optimized kernel, the stride starts at N/2 = 4 and is halved after each iteration. Partial sums are stored in 
+consecutive memory locations, improving memory coalescing and reducing control divergence for larger inputs.  
+For iteration 1, stride = 4, A[0]=6+5=11, A[1]=2+8=10, A[2]=7+3=10, A[3]=4+1=5. Array content is {11, 10, 10, 5, 5, 8, 3, 1}  
+For iteration 2, stride = 2, A[0]=11+10=21, A[1]=10+5=15. Array content is {21, 15, 10, 5, 5, 8, 3, 1}  
+For iteration 3: Stride = 1, A[0]=21+15=36. Array content is {36, 15, 10, 5, 5, 8, 3, 1}  
+
+
+Chapter 11  
+```cpp
+#define NUM_WARPS 32
+#define WARP_SIZE 32
+#define BLOCK_DIM 1024
+#define COARSE_FACTOR 4
+
+void sequential_scan(float* input, float* output, int n)
+{
+  output[0] = input[0];
+  for (int i = 1; i < n; ++i) {
+    output[i] = output[i-1] + input[i];
+  }
+}
+
+__global__ void scan_kernel(float* input, float* output, int n)
+{
+  __shared__ float buffer_s[BLOCK_DIM];
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    buffer_s[threadIdx.x] = input[i];
+  } else {
+    buffer_s[threadIdx.x] = 0.0f;
+  }
+  for (int stride = 1; stride < blockDim.x; stride *= 2) {
+    __syncthreads();
+    float temp;
+    if (threadIdx.x >= stride) {
+      temp = buffer_s[threadIdx.x] + buffer_s[threadIdx.x - stride];
+    }
+    __syncthreads();
+    if (threadIdx.x >= stride) {
+      buffer_s[threadIdx.x] = temp;
+    }
+  }
+  if (i < n) {
+    output[i] = buffer_s[threadIdx.x];
+  }
+}
+
+__global__ void scan_kernel(float* input, float* output, int n)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  __shared__ float buffer1_s[BLOCK_DIM];
+  __shared__ float buffer2_s[BLOCK_DIM];
+  float *inBuffer_s = buffer1_s;
+  float *outBuffer_s = buffer2_s;
+  inBuffer_s[threadIdx.x] = (i < n) ? input[i] : 0.0f;
+  for (int stride = 1; stride < blockDim.x; stride *= 2) {
+    __syncthreads();
+    if (threadIdx.x >= stride) {
+      outBuffer_s[threadIdx.x] = inBuffer_s[threadIdx.x] + inBuffer_s[threadIdx.x - stride];
+    } else {
+      outBuffer_s[threadIdx.x] = inBuffer_s[threadIdx.x];
+    }
+    float* temp = inBuffer_s;
+    inBuffer_s = outBuffer_s;
+    outBuffer_s = temp;
+  }
+  if (i < n) {
+    output[i] = inBuffer_s[threadIdx.x];
+  }
+}
+
+__device__ float warpScan(float val)
+{
+  for (int stride = 1; stride < WARP_SIZE; stride *= 2) {
+    float leftVal = __shfl_up_sync(0xffffffff, val, stride);
+    if (laneIdx() >= stride) {
+      val += leftVal;
+    }
+  }
+  return val;
+}
+
+__device__ float blockScan(float val)
+{
+  val = warpScan(val);
+  __shared__ float warpSums_s[NUM_WARPS];
+  if (laneIdx() == WARP_SIZE - 1) {
+    warpSums_s[warpIdx()] = val;
+  }
+  __syncthreads();
+  if (warpIdx() == 0) {
+    float warpSum = (threadIdx.x < NUM_WARPS) ? warpSums_s[threadIdx.x] : 0.0f;
+    warpSum = warpScan(warpSum);
+    if (threadIdx.x < NUM_WARPS) {
+      warpSums_s[threadIdx.x] = warpSum;
+    }
+  }
+  __syncthreads();
+  if (waprIdx() > 0) {
+    val += warpSums_s[warpIdx() - 1];
+  }
+  return val;
+}
+
+__global__ void scan_kernel(float* input, float* output, int n)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  float val = (i < n) ? input[i] : 0.0f;
+  val = blockscan(val);
+  if (i < n) {
+    output[i] = val;
+  }
+}
+
+__global__ void scan_kernel(float* input, float* output, int n) 
+{
+  int blockSegment = blockIdx.x * COARSE_FACTOR * BLOCK_DIM;
+  __shared__ float buffer_s[COARSE_FACTOR * BLOCK_DIM];
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    buffer_s[c * BLOCK_DIM + threadIdx.x] = input[blockSegment + c * BLOCK_DIM + threadIdx.x];
+  }
+  __syncthreads();
+  int threadSegment = threadIdx.x * COARSE_FACTOR;
+  for (int c = 1; c < COARSE_FACTOR; ++c) {
+    buffer_s[threadSegment + c] += buffer_s[threadSegment + c - 1];
+  }
+  float threadSum = buffer_s[threadSegment + COARSE_FACTOR - 1];
+  threadSum = blockSum(threadSum);
+  __shared__ float theadSums[BLOCK_DIM];
+  threadSums[threadIdx.x] = threadSum;
+  __syncthreads();
+  if (threadIdx.x > 0) {
+    float prevPartialSum = threadSums[threadIdx.x - 1];
+    for (int c = 0; c < COARSE_FACTOR; ++c) {
+      buffer_s[threadSegment + c] += prevPartialSum;
+    }
+  }
+  __syncthreads();
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    output[blockSegment + c * BLOCK_DIM + threadIdx.x] = buffer_s[c * BLOCK_DIM + threadIdx.x];
+  }
+}
+
+__global__ void scan_kernel(float* input, float* output, int n)
+{
+  int blockSegment = blockIdx.x * COARSE_FACTOR * BLOCK_DIM;
+  __shared__ float buffer_s[COARSE_FACTOR * BLOCK_DIM];
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    buffer_s[c * BLOCK_DIM + threadIdx.x] = input[blockSegment + c * BLOCK_DIM + threadIdx.x];
+  }
+  __syncthreads();
+  int threadSegment = threadIdx.x * COARSE_FACTOR;
+  float buffer_r[COARSE_FACTOR];
+  buffer_r[0] = buffer_s[threadSegment];
+#pragma unroll
+  for (int c = 1; c < COARSE_FACTOR; ++c) {
+    buffer_r[c] = buffer_s[threadSegment + c] + buffer_r[c-1];
+  }
+  float threadSum = buffer_r[COARSE_FACTOR - 1];
+  threadSum = blockScan(threadSum);
+  __shared__ float threadSums[BLOCK_DIM];
+  threadSums[threadIdx.x] = threadSum;
+  __syncthreads();
+  float prevPartialSum = 0.0f;
+  if (threadIdx.x > 0) {
+    prevPartialSum = threadSums[threadIdx.x - 1];
+  }
+#pragma unroll 
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    buffer_s[threadSegment + c] = buffer_r[c] + prevPartialSum;
+  }
+  __syncthreads();
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    output[blockSegment + c * BLOCK_DIM + threadIdx.x] = buffer_s[c * BLOCK_DIM + threadIdx.x];
+  }
+}
+
+__device__ interBlockScan(float val, uint32_t bid, float* partialSums, uint32_t* flags)
+{
+  __shared__ float prevBlockPartialSum_s;
+  if (threadIdx.x == blockDim.x - 1) {
+    if (bid > 0) {
+      cuda::atomic_ref<uint32_t, cuda::thread_scope_device> prevBlockFlag_ref(flags[bid - 1]);
+      while (prevBlockFlag_ref.fetch_add(0, cuda::memory_order_acquire) == 0);
+      prevBlockPartialSum_s = partialSums[bid - 1];
+    } else {
+      prevBlockPartialSum_s = 0.0f;
+    }
+    partialSums[bid] = prevBlockPartialSum_s + val;
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> blockFlag_ref(flags[bid]);
+    blockFlag_ref.fetch_add(1, cuda::memory_order_release);
+  }
+  __syncthreads();
+  return prevBlockPartialSum_s;
+}
+
+__global__ void scan_kernel(float* input, float* output, uint32_t* blockCounter, float* partialSum, uint32_t* flags, int n)
+{
+  __shared__ uint32_t bid_s;
+  for (threadIdx.x == 0) {
+    cuda::atomic_ref<uint32_t, cuda::thread_scope_device> blockCounter_ref(*blockCounter);
+    bid_s = blockCounter_ref.fetch_add(1, cuda::memory_order_relaxed);
+  }
+  __syncthreads();
+  uint32_t bid = bid_s;
+  int blockSegment = COARSE_FACTOR * bid * blockDim.x;
+  __shared__ float buffer_s[COARSE_FACTOR * BLOCK_DIM];
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    buffer_s[c * BLOCK_DIM + threadIdx.x] = input[blockSegment + c * BLOCK_DIM + threadIdx.x];
+  }
+  __syncthreads();
+  int threadSegment = threadIdx.x * COARSE_FACTOR;
+  float buffer_r[COARSE_FACTOR];
+  buffer_r[0] = buffer_s[threadSegment];
+#pragma unroll 
+  for (int c = 1; c < COARSE_FACTOR; ++c) {
+    buffer_r[c] = buffer_s[threadSegment + c] + buffer_r[c - 1];
+  }
+  float threadSum = buffer_r[COARSE_FACTOR - 1];
+  threadSum = blockScan(threadSum);
+  __shared__ float threadSums[BLOCK_DIM];
+  threadSums[threadIdx.x] = threadSum;
+  __syncthreads();
+  float prevPartialSum = 0.0f;
+  if (threadIdx.x > 0) {
+    prevPartialSum = threadSums[threadIdx.x - 1];
+  }
+#pragma unroll 
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    buffer_r[c] += prevPartialSum;
+  }
+  float prevBlockPartialSum = interBlockScan(buffer_r[COARSE_FACTOR - 1], bid, partialSum, flags);
+#pragma unroll 
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    buffer_s[threadSegment + c] = buffer_r[c] + prevBlockPartialSum;
+  }
+  __syncthreads();
+  for (int c = 0; c < COARSE_FACTOR; ++c) {
+    output[blockSegment + c * BLOCK_DIM + threadIdx.x] = buffer_s[c * BLOCK_DIM + threadIdx.x];
+  }
+}
+```
+
+Ex11-1. Consider the following array: [4 6 7 1 2 8 5 2]. Perform a parallel inclusive prefix scan on the array using the 
+Kogge-Stone algorithm. Report the intermediate states of the array after each step.  
+
+Ex11-2. Analyze the Kogge-Stone parallel scan kernel in Fig. 11.3. Show that control divergence only occurs in the first 
+warp of each block for stride values up to half of the warp size. That is, for warp size 32, control divergence will occur 
+to iterations for stride values 1, 2, 4, 8, and 16.  
+
+Ex11-3. For the Kogge-Stone scan kernel in Fig. 11.3, assuming that we have 2048 elements, how many add operations are 
+performed in total?  
+
+Ex11-4. Modify the kernel in Fig. 11.13 to use vector loads and stores and to eliminated shared memory bank conflicts.  
+
+Ex11-5. Modify the interBlockScan device function in Fig. 11.17 to use decoupled lookback instead of single-lookback.  
+
+Ex11-6. Consider the following array: [4 6 7 1 2 8 5 2]. Perform a parallel inclusive prefix scan on the array using the 
+Brent-Kung algorithm. Report the intermediate states of the array after each step.  
+
+Ex11-7. Implement a CUDA kernel that executes the Brent-Kung algorithm to scan an array at the block level.  
