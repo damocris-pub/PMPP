@@ -1361,15 +1361,15 @@ __constant__ float F[2 * FILTER_RADIUS + 1][2 * FILTER_RADIUS + 1];
 
 __global__ void convolution_tiled_2D_kernel(const float* N, float* P, int width, int height)
 {
-  __shared__ float tile[TILE_DIM][TILE_DIM];
+  __shared__ float tile_s[TILE_DIM][TILE_DIM];
   int tid = threadIdx.y * OUT_TILE_DIM + threadIdx.x;
   for (int i = tid;  i < TILE_DIM * TILE_DIM; i += OUT_TILE_DIM * OUT_TILE_DIM) {
     int in_y = blockIdx.y * OUT_TILE_DIM - FILTER_RADIUS + i / TILE_DIM;
     int in_x = blockIdx.x * OUT_TILE_DIM - FILTER_RADIUS + i % TILE_DIM;
     if (in_y >= 0 && in_y < height && in_x >= 0 && in_x < width) {
-      tile[i / TILE_DIM][i % TILE_DIM] = N[in_y * width + in_x];
+      tile_s[i / TILE_DIM][i % TILE_DIM] = N[in_y * width + in_x];
     } else {
-      tile[i / TILE_DIM][i % TILE_DIM] = 0.0f;
+      tile_s[i / TILE_DIM][i % TILE_DIM] = 0.0f;
     }
   }
   __syncthreads();
@@ -1379,7 +1379,7 @@ __global__ void convolution_tiled_2D_kernel(const float* N, float* P, int width,
   float sum = 0.0f;
   for (int i = 0; i < 2 * FILTER_RADIUS + 1; ++i) {
     for (int j = 0; j < 2 * FILTER_RADIUS + 1; ++j) {
-      sum += F[i][j] * tile[threadIdx.y + i][threadIdx.x + j];
+      sum += F[i][j] * tile_s[threadIdx.y + i][threadIdx.x + j];
     }
   }
   P[y * width + x] = sum;
@@ -1860,7 +1860,7 @@ __global__ void twoStageWarpLevelSumReductionKernel(float* input, float* output)
   partialSum = warp_reduce(partialSum);
   __shared__ float partialSum_s[BLOCK_DIM / WARP_SIZE];
   if (laneIdx() == 0) {
-    partialSum_s[waprIdx()] = partialSum;
+    partialSum_s[warpIdx()] = partialSum;
   }
   __syncthreads();
   if (warpIdx() == 0) {
@@ -2112,7 +2112,7 @@ For iteration 3: Stride = 1, A[0]=21+15=36. Array content is {36, 15, 10, 5, 5, 
 
 Chapter 11  
 ```cpp
-#define NUM_WARPS 32
+#define NUM_WARPS BLOCK_DIM / WARP_SIZE
 #define WARP_SIZE 32
 #define BLOCK_DIM 1024
 #define COARSE_FACTOR 4
@@ -2174,7 +2174,10 @@ __global__ void scan_kernel(float* input, float* output, int n)
   }
 }
 
-__device__ float warpScan(float val)
+__device__ unsigned int warpIdx() { return threadIdx.x / WARP_SIZE; }
+__device__ unsigned int laneIdx() { return threadIdx.x % WARP_SIZE; }
+
+__device__ float warp_scan(float val)
 {
   for (int stride = 1; stride < WARP_SIZE; stride *= 2) {
     float leftVal = __shfl_up_sync(0xffffffff, val, stride);
@@ -2187,21 +2190,21 @@ __device__ float warpScan(float val)
 
 __device__ float blockScan(float val)
 {
-  val = warpScan(val);
-  __shared__ float warpSums_s[NUM_WARPS];
+  __shared__ float warpSums_s[BLOCK_DIM / WARP_SIZE];
+  val = warp_scan(val);
   if (laneIdx() == WARP_SIZE - 1) {
     warpSums_s[warpIdx()] = val;
   }
   __syncthreads();
   if (warpIdx() == 0) {
-    float warpSum = (threadIdx.x < NUM_WARPS) ? warpSums_s[threadIdx.x] : 0.0f;
-    warpSum = warpScan(warpSum);
-    if (threadIdx.x < NUM_WARPS) {
-      warpSums_s[threadIdx.x] = warpSum;
+    if (threadIdx.x < BLOCK_DIM / WARP_SIZE) {
+      warpSums_s[threadIdx.x] = warp_scan(warpSums_s[threadIdx.x]);
+    } else {
+      warpSums_s[threadIdx.x] = 0.0f;
     }
   }
   __syncthreads();
-  if (waprIdx() > 0) {
+  if (warpIdx() > 0) {
     val += warpSums_s[warpIdx() - 1];
   }
   return val;
@@ -2230,12 +2233,12 @@ __global__ void scan_kernel(float* input, float* output, int n)
     buffer_s[threadSegment + c] += buffer_s[threadSegment + c - 1];
   }
   float threadSum = buffer_s[threadSegment + COARSE_FACTOR - 1];
-  threadSum = blockSum(threadSum);
-  __shared__ float theadSums[BLOCK_DIM];
-  threadSums[threadIdx.x] = threadSum;
+  threadSum = blockScan(threadSum);
+  __shared__ float theadSum_s[BLOCK_DIM];
+  theadSum_s[threadIdx.x] = threadSum;
   __syncthreads();
   if (threadIdx.x > 0) {
-    float prevPartialSum = threadSums[threadIdx.x - 1];
+    float prevPartialSum = theadSum_s[threadIdx.x - 1];
     for (int c = 0; c < COARSE_FACTOR; ++c) {
       buffer_s[threadSegment + c] += prevPartialSum;
     }
@@ -2263,12 +2266,12 @@ __global__ void scan_kernel(float* input, float* output, int n)
   }
   float threadSum = buffer_r[COARSE_FACTOR - 1];
   threadSum = blockScan(threadSum);
-  __shared__ float threadSums[BLOCK_DIM];
-  threadSums[threadIdx.x] = threadSum;
+  __shared__ float threadSum_s[BLOCK_DIM];
+  threadSum_s[threadIdx.x] = threadSum;
   __syncthreads();
   float prevPartialSum = 0.0f;
   if (threadIdx.x > 0) {
-    prevPartialSum = threadSums[threadIdx.x - 1];
+    prevPartialSum = threadSum_s[threadIdx.x - 1];
   }
 #pragma unroll 
   for (int c = 0; c < COARSE_FACTOR; ++c) {
@@ -2323,12 +2326,12 @@ __global__ void scan_kernel(float* input, float* output, uint32_t* blockCounter,
   }
   float threadSum = buffer_r[COARSE_FACTOR - 1];
   threadSum = blockScan(threadSum);
-  __shared__ float threadSums[BLOCK_DIM];
-  threadSums[threadIdx.x] = threadSum;
+  __shared__ float threadSum_s[BLOCK_DIM];
+  threadSum_s[threadIdx.x] = threadSum;
   __syncthreads();
   float prevPartialSum = 0.0f;
   if (threadIdx.x > 0) {
-    prevPartialSum = threadSums[threadIdx.x - 1];
+    prevPartialSum = threadSum_s[threadIdx.x - 1];
   }
 #pragma unroll 
   for (int c = 0; c < COARSE_FACTOR; ++c) {
@@ -2349,18 +2352,246 @@ __global__ void scan_kernel(float* input, float* output, uint32_t* blockCounter,
 Ex11-1. Consider the following array: [4 6 7 1 2 8 5 2]. Perform a parallel inclusive prefix scan on the array using the 
 Kogge-Stone algorithm. Report the intermediate states of the array after each step.  
 
+The Kogge-Stone algorithm performs a parallel inclusive prefix scan by adding elements at increasing stride of $(1, 2, 
+4, \ldots)$ in each step. Given array is [4 6 7 1 2 8 5 2], and n = 8, the number of steps required is 3. At each step, 
+all additions are performed in parallel using values from the previous step.  
+Step 1, stride = 1. Each element adds the element one position to its left, [4, 6+4, 7+6, 1+7, 2+1, 8+2, 5+8, 2+5], 
+and result is [4, 10, 13, 8, 3, 10, 13, 7].   
+Step 2, stride = 2. Each element adds the element two positions to its left, [4, 10, 13+4, 8+10, 3+13, 10+8, 13+3, 7+10],
+and result is [4, 10, 17, 18, 16, 18, 16, 17].  
+Step 3, stride = 4. Each element adds the element four positions to its left, [4, 10, 17, 18, 16+4, 18+10, 16+17, 17+18],
+and result is [4, 10, 17, 18, 20, 28, 33, 35].  
+
 Ex11-2. Analyze the Kogge-Stone parallel scan kernel in Fig. 11.3. Show that control divergence only occurs in the first 
 warp of each block for stride values up to half of the warp size. That is, for warp size 32, control divergence will occur 
 to iterations for stride values 1, 2, 4, 8, and 16.  
 
+The condition responsible for control divergence is `if (threadIdx.x >= stride)`. In each iteration, the stride doubles 
+$(1, 2, 4, 8, 16, 32, 64, \ldots)$. Threads with `threadIdx.x < stride` are inactive for the addition, and threads with 
+`threadIdx.x >= stride` are active for the addition. Assuming a warp size of 32, the following table shows thread activity 
+in the first warp for different stride values:
+| Stride | Inactive threads in Warp 0 | Active threads in Warp 0 | Divergence |
+|---:|---|---|:---:|
+| 1 | 0 | 1–31 | Yes |
+| 2 | 0–1 | 2–31 | Yes |
+| 4 | 0–3 | 4–31 | Yes |
+| 8 | 0–7 | 8–31 | Yes |
+| 16 | 0–15 | 16–31 | Yes |
+| 32 | 0–31 | None | No |
+| 64 | 0–31 | None | No |
+
+So for stride values (1, 2, 4, 8, 16), the first warp contains both active and inactive threads, causing control divergence.
+And all threads in subsequent warps have `threadIdx.x >= 32`, so they satisfy the condition and remain active. Therefore, 
+only the first warp experiences control divergence. For `stride >= 32`, since the stride doubles in every iteration, all 
+subsequent stride values are multiples of 32. At stride 32, Warp 0 is entirely inactive, while all remaining warps are 
+entirely active. At stride 64, Warps 0 and 1 are entirely inactive, while all remaining warps are entirely active. The 
+boundary between active and inactive threads always aligns with a warp boundary. Therefore, no individual warp contains 
+both active and inactive threads, and no control divergence occurs.
+
 Ex11-3. For the Kogge-Stone scan kernel in Fig. 11.3, assuming that we have 2048 elements, how many add operations are 
 performed in total?  
 
+In the Kogge-Stone scan kernel, the stride doubles in each iteration. Only threads satisfying `threadIdx.x >= stride` 
+perform an addition. Therefore, each iteration performs `N - stride` additions.
+| Iteration | Stride | Number of Additions |
+|---:|---:|---:|
+| 1 | 1 | 2047 |
+| 2 | 2 | 2046 |
+| 3 | 4 | 2044 |
+| 4 | 8 | 2040 |
+| 5 | 16 | 2032 |
+| 6 | 32 | 2016 |
+| 7 | 64 | 1984 |
+| 8 | 128 | 1920 |
+| 9 | 256 | 1792 |
+| 10 | 512 | 1536 |
+| 11 | 1024 | 1024 |
+| **Total** | | **20,481** |
+
+The general formula is $\sum_{i=0}^{\log_2 N-1}(N-2^i) = N\log_2 N-(N-1)$. For N = 2048, the total addition is 20481. 
+
 Ex11-4. Modify the kernel in Fig. 11.13 to use vector loads and stores and to eliminated shared memory bank conflicts.  
 
+The modified kernel keep each thread's four elements in registers, use `__shfl_up_sync()` for intra-warp communication,
+store only one sum per warp in shared memory, access `warpSum_s[lane]` consecutively when scanning warp sums, and use 
+shared memory broadcasts when threads in a warp read the same preceding warp sum. So consecutive 32-bit words map to 
+successive shared memory banks, and reads of the same word are broadcast without bank conflicts.  
+```cpp
+#define BLOCK_SIZE 256
+#define COARSE_FACTOR 4
+#define WARP_SIZE 32
+
+__device__ float warp_scan(float val)
+{
+  for (int stride = 1; stride < WARP_SIZE; stride *= 2) {
+    float leftVal = __shfl_up_sync(0xffffffff, val, stride);
+    if (threadIdx.x % WARP_SIZE >= stride) {
+      val += leftVal;
+    }
+  }
+  return val;
+}
+
+__global__ void scan_kernel(float* input, float* output, int n)
+{
+  __shared__ float warpSum_s[BLOCK_SIZE / WARP_SIZE];
+  int lane = threadIdx.x % WARP_SIZE;
+  int warp = threadIdx.x / WARP_SIZE;
+  int i = (blockIdx.x * BLOCK_SIZE + threadIdx.x) * COARSE_FACTOR;
+  float4 data = make_float4(0, 0, 0, 0);
+  if (i + 3 < n) {
+    data = ((float4 *)input)[i/4];
+  } else {
+    if (i < n) data.x = input[i];
+    if (i + 1 < n) data.y = input[i + 1];
+    if (i + 2 < n) data.z = input[i + 2];
+  }
+  data.y += data.x;
+  data.z += data.y;
+  data.w += data.z;
+  float threadSum = warp_scan(data.w);
+  if (lane == WARP_SIZE - 1) {
+    warpSum_s[warp] = threadSum;
+  }
+  __syncthreads();
+  if (warp == 0) {
+    if (threadIdx.x < BLOCK_SIZE / WARP_SIZE) {
+      warpSum_s[threadIdx.x] = warp_scan(warpSums_s[threadIdx.x]);
+    } else {
+      warpSum_s[threadIdx.x] = 0.0f;
+    }
+  }
+  __syncthreads();
+  float offset == 0.0;
+  if (lane > 0) {
+    offset = __shfl_up_sync(0xffffffff, threadSum, 1);
+  }
+  if (warp > 0) {
+    offset += warpSum_s[warp - 1];
+  }
+  data.x += offset;
+  data.y += offset;
+  data.z += offset;
+  data.w += offset;
+  if (i + 3 < n) {
+    ((float4 *)output)[i/4] = data;
+  } else {
+    if (i < n) output[i] = data.x;
+    if (i + 1 < n) output[i + 1] = data.y;
+    if (i + 2 < n) output[i + 2] = data.z;
+  }
+}
+
+int sectionSize = BLOCK_SIZE * COARSE_FACTOR;
+int numBlocks = (N + sectionSize - 1) / sectionSize;
+scan_kernel<<<numBlocks, BLOCK_SIZE>>>(input, output, n);
+```
+
 Ex11-5. Modify the interBlockScan device function in Fig. 11.17 to use decoupled lookback instead of single-lookback.  
+
+The main difference between single-lookback and decoupled lookback is that a block does not have to wait for its immediate 
+predecessor to finish computing its global prefix sum. Instead, each block publishes its local sum as soon as it becomes 
+available and looks backward through preceding blocks until it encounters a completed prefix sum. This allows multiple blocks 
+to make progress concurrently.  
+Instead of using a binary flag, we use three states:
+| Flag | State | Meaning |
+|---|---|---|
+| `0` | `NOT_READY` | The block has not finished its local scan. |
+| `1` | `PARTIAL` | The block's local sum is available. |
+| `2` | `COMPLETE` | The block's inclusive global prefix sum is available. |
+
+We also maintain two global arrays: `blockSums[i]` for local sum of block `i` and `prefixSums[i]` for sum of all elements 
+from block `0` through block `i`, inclusive.
+```cpp
+enum {
+  NOT_READY = 0,
+  PARTIAL = 1,
+  COMPLETE = 2;
+};
+
+__device__ float interBlockScan(uint32_t bid, float blockSum, float* blockSums, float* prefixSums, int* flags) 
+{
+  __shared__ float previousSum;
+  if (threadIdx.x == 0) {
+    cuda::atomic_ref<int, cuda::thread_scope_device> bflag(flags[bid]);
+    blockSums[bid] = blockSum;
+    bflag.store(PARTIAL, cuda::memory_order_release);
+    float sum = 0.0f;
+    for (int i = bid - 1; i >= 0; --i) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> flag(flags[i]);
+      int status;
+      do {
+        status = flag.load(cuda::memory_order_acquire);
+      } while (status == NOT_READY);
+      if (status == COMPLETE) {
+        sum += prefixSums[i];
+        break;
+      } else {
+        sum += blockSums[i];
+      }
+    }
+    previousSum = sum;
+    prefixSum[bid] = sum + blockSum;
+    bflag.store(COMPLETE, cuda::memory_order_release);
+  }
+  __syncthreads();
+  return previousSum;
+}
+
+cudaMemset(flags, 0, numBlocks * sizeof(int));
+```
 
 Ex11-6. Consider the following array: [4 6 7 1 2 8 5 2]. Perform a parallel inclusive prefix scan on the array using the 
 Brent-Kung algorithm. Report the intermediate states of the array after each step.  
 
+The Brent-Kung algorithm consists of two phases: the Up-sweep (Reduction) Phase which computes partial sums in a tree 
+structure, and the Down-sweep (Distribution) which propagates partial sums to obtain the inclusive prefix sums. For n = 8 
+elements, the total number of parallel steps is $2\log_2(n)-1 = 5$.  
+Step 1, stride = 1. Perform the following additions in parallel: A[1]=4+6=10, A[3]=7+1=8, A[5]=2+8=10, A[7]=5+2=7, so 
+result is [4 10 7 8 2 10 5 7].  
+Step 2, stride = 2. Perform the following additions in parallel: A[3]=10+8=18, A[7]=10+7=17, so result is [4 10 7 18 2 
+10 5 17].  
+Step 3, stride = 4. Perform the following addition A[7]=18+17=35, so result is [4 10 7 18 2 10 5 35].  
+Step 4, stride = 2. Perform the following addition A[5]=18+10=28, so result is [4 10 7 18 2 28 5 35].  
+Step 5, stride = 1. Perform the following additions in parallel, A[2]=10+7=17, A[4]=18+2=20, A[6]=28+5=33, so result is 
+[4 10 17 18 20 28 33 35].  
+
 Ex11-7. Implement a CUDA kernel that executes the Brent-Kung algorithm to scan an array at the block level.  
+
+```cpp
+#define BLOCK_SIZE 256
+
+__global__ void scan_kernel(float* input, float* output, int n)
+{
+  __shared__ float buffer_s[2*BLOCK_SIZE];
+  int i = blockIdx.x * 2 * BLOCK_SIZE + threadIdx.x;
+  buffer_s[threadIdx.x] = (i < n) ? input[i] : 0.0f;
+  buffer_s[threadIdx.x + BLOCK_SIZE] = (i + BLOCK_SIZE < n) ? input[i] : 0.0f;
+  __syncthreads();
+  //phase 1: reduction
+  for (int stride = 1; stride <= BLOCK_SIZE; stride *= 2) {
+    int index = (threadIdx.x + 1) * 2 * stride - 1;
+    if (index < 2 * BLOCK_SIZE) {
+      buffer_s[index] += buffer_s[index - stride];
+    }
+    __syncthreads();
+  }
+  //phase 2: reverse distribution
+  for (int stride = BLOCK_SIZE / 2; stride >= 1; stride /= 2) {
+    int index = (threadIdx.x + 1) * 2 * stride - 1;
+    if (index + stride < 2 * BLOCK_SIZE) {
+      buffer_s[index + stride] += buffer_s[index];
+    }
+    __syncthreads();
+  }
+  if (i < n) {
+    output[i] = buffer_s[threadIdx.x];
+  }
+  if (i + BLOCK_SIZE < n) {
+    output[i + BLOCK_SIZE] = buffer_s[threadIdx.x + BLOCK_SIZE];
+  }
+}
+
+int numBlocks = (n + SECTION_SIZE - 1) / SECTION_SIZE;
+scan_kernel<<<numBlocks, BLOCK_SIZE>>>(input, output, n);
+```
