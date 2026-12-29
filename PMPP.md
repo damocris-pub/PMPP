@@ -2595,3 +2595,120 @@ __global__ void scan_kernel(float* input, float* output, int n)
 int numBlocks = (n + SECTION_SIZE - 1) / SECTION_SIZE;
 scan_kernel<<<numBlocks, BLOCK_SIZE>>>(input, output, n);
 ```
+
+
+Chapter 12  
+```cpp
+using cond = bool (*)(int);
+
+__global__ void filter_kernel(int* input, int* output, int n, int* outputSize)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    int val = input[i];
+    if (cond(val)) {
+      cuda::atomic_ref<int, cuda::thread_scope_device> outputSize_ref(*outputSize);
+      int j = outputSize_ref.fetch_add(1, cuda::memory_order_relaxed);
+      output[j] = val;
+    }
+  }
+}
+
+__global__ void filter_kernel(int* input, int* output, int n, int* outputSize)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    int val = input[i];
+    uint32_t j;
+    if (cond(val)) {
+      uint32_t activeThreads = __activemask();
+      uint32_t leader = __ffs(activeThreads) - 1;
+      if (laneIdx() == leader) {
+        int numActive = __popc(activeThreads);
+        cuda::atomic_ref<int, cuda::thread_scope_device> outputSize_ref(*outputSize);
+        j = outputSize_ref.fetch_add(numActive, cuda::memory_order_relaxed);
+      }
+      j = __shfl_sync(activeThreads, j, leader);
+      uint32_t previousThreads = (1 << laneIdx()) - 1;
+      uint32_t previousActiveThreads = activeThreads & previousThreads;
+      int offset = __popc(previousActiveThreads);
+      output[j + offset] = val;
+    }
+  }
+}
+
+__global__ void filter_kernel(int* input, int* output, int n, int* outputSize)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    int val = input[i];
+    if (cond(val)) {
+      coalesced_group activeThreads = coalesced_threads();
+      uint32_t j;
+      if (activeThreads.thread_rank() == 0) {
+        int numActive = activeThreads.size();
+        cuda::atomic_ref<int, cuda::thread_scope_device> outputSize_ref(*outputSize);
+        j = outputSize_ref.fetch_add(numActive, cuda::memory_order_relaxed);
+      }
+      j = activeThreads.shfl(j, 0);
+      int offset = activeThreads.thread_rank();
+      output[j + offset] = val;
+    }
+  }
+}
+
+#define BLOCK_DIM 256
+
+__global__ void filter_kernel(int* input, int* output, int n, int* outputSize)
+{
+  __shared__ int output_s[BLOCK_DIM];
+  __shared__ int outputSize_s;
+  if (threadIdx.x == 0) {
+    outputSize_s = 0;
+  }
+  __syncthreads();
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  if (i < n) {
+    int val = input[i];
+    if (cond(val)) {
+      cuda::atomic_ref<int, cuda::thread_scope_block> outputSize_s_ref(outputSize_s);
+      int j = outputSize_s_ref.fetch_add(1, cuda::memory_order_relaxed);
+      output_s[j] = val;
+    }
+  }
+  __syncthreads();
+  __shared__ int j;
+  if (threadIdx.x == 0) {
+    cuda::atomic_ref<int, cuda::thread_scope_device> outputSize_ref(*outputSize);
+    j = outputSize_ref.fetch_add(outputSize_s, cuda::memory_order_relaxed);
+  }
+  __syncthreads();
+  if (threadIdx.x < outputSize_s) {
+    output[j + threadIdx.x] = output_s[threadidx.x];
+  }
+}
+
+__global__ void filter_kernel(int* input, int* output, int n, int* outputSize)
+{
+  int i = blockIdx.x * blockDim.x + threadIdx.x;
+  int val = input[i];
+  uint8_t keep = cond(val) ? 1 : 0;
+  int offset = gridExclusiveScan(keep);
+  if (keep) {
+    output[offset] = val;
+  }
+  if (i == n-1) {
+    *outputSize = offset + keep;
+  }
+}
+```
+
+Ex12-1. Implement a stable filter with exclusive scan as three separate kernels: condition evaluation, exclusive scan, and 
+output generation.  
+
+Ex12-2. Implement stable filter as a single kernel by adding the filtering code into a one-pass scan kernel. What are the 
+major advantages of a single-kernel implementation?  
+
+Ex12-3. Apply privatization to the kernel in Exercise 2.  
+
+Ex12-4. Apply thread coarsening to the kernel in Exercise 3.  
